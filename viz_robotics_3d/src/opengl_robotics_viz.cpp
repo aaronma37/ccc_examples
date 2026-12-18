@@ -20,7 +20,11 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr uint32_t kMaxAgents = 8;
 constexpr size_t kMaxTrailPts = 90;
-constexpr size_t kMaxHistoryFrames = 1000; // ~40s at 25 Hz
+
+struct TrailPoint {
+    uint32_t step_idx;
+    CccVec3f pos;
+};
 
 constexpr uint32_t kVizBeginFrame = 0;
 constexpr uint32_t kVizEntity     = 1;
@@ -435,7 +439,6 @@ struct OpenGlRoboticsViz {
     float target_x = 0.0f, target_y = 0.0f, target_z = 2.0f;
     bool dragging_orbit = false;
     bool dragging_pan = false;
-    bool dragging_timeline = false;
 
     // Visualization toggles ("See what the robot sees")
     int  focus_agent = -1;      // -1 = all swarm, 0..7 = isolate drone k
@@ -445,15 +448,17 @@ struct OpenGlRoboticsViz {
     bool show_plans = true;     // [V]
     bool show_hud = true;       // [H]
 
-    // DVR Playback state (Pause / Rewind / Fast-Forward / Timeline Scrub)
+    // Live Engine Playback state (driven via SimControl@v1 -> physics_rt)
     bool paused = false;        // [Space]
-    bool follow_live = true;    // [Enter] returns to live edge
     int  speed_idx = 2;         // 0=0.25x, 1=0.5x, 2=1.0x, 3=2.0x, 4=4.0x
     static constexpr float kSpeeds[5] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };
-    double playhead = 0.0;      // floating frame index inside `history`
 
+    // Double-buffered zero-growth frame storage (< 100 KB total heap forever!)
     VizFrame staging;
-    std::deque<VizFrame> history;
+    VizFrame active;
+    bool has_frame = false;
+    uint32_t last_step_idx = 0;
+    std::deque<TrailPoint> trails[kMaxAgents];
 
     uint32_t frames_rx = 0;
     uint32_t frames_drawn = 0;
@@ -466,6 +471,12 @@ struct OpenGlRoboticsViz {
         height = static_cast<int>(cfg.i64("height", 780));
         cam_dist = static_cast<float>(cfg.f64("cam_dist", 22.0));
         headless = cfg.flag("headless", false);
+        staging.entities.reserve(128);
+        staging.rays.reserve(600);
+        staging.segments.reserve(256);
+        active.entities.reserve(128);
+        active.rays.reserve(600);
+        active.segments.reserve(256);
         return ctx.provide<IVizSink>("sink_api", this);
     }
 
@@ -585,42 +596,40 @@ struct OpenGlRoboticsViz {
         } else if (pkt.kind == kVizSegment) {
             staging.segments.push_back(pkt);
         } else if (pkt.kind == kVizEndFrame) {
-            // If the real physics_rt sim rewound or reset, trim trail history to match!
-            while (!history.empty() && history.back().step_idx >= staging.step_idx) {
-                history.pop_back();
-            }
-            history.push_back(staging);
-            if (history.size() > kMaxHistoryFrames) {
-                history.pop_front();
-                if (!follow_live) {
-                    playhead = std::max(0.0, playhead - 1.0);
+            // If the real physics_rt sim rewound or reset, trim lightweight trail history to match!
+            if (has_frame && staging.step_idx < last_step_idx) {
+                for (uint32_t i = 0; i < kMaxAgents; ++i) {
+                    while (!trails[i].empty() && trails[i].back().step_idx >= staging.step_idx) {
+                        trails[i].pop_back();
+                    }
                 }
             }
-            if (follow_live || sim_ctrl.valid()) {
-                playhead = static_cast<double>(history.size() - 1);
+            last_step_idx = staging.step_idx;
+            std::swap(active, staging);
+            has_frame = true;
+
+            // Record lightweight quadrotor trails (fixed max 90 pts/agent -> ~8 KB total)
+            for (const auto& e : active.entities) {
+                if (e.layer == 0 && e.subtype == 0 && e.id < kMaxAgents) {
+                    auto& tr = trails[e.id];
+                    if (tr.empty()) {
+                        tr.push_back({ active.step_idx, e.p0 });
+                    } else {
+                        const auto& last = tr.back().pos;
+                        float dx = e.p0.x - last.x, dy = e.p0.y - last.y, dz = e.p0.z - last.z;
+                        if (dx*dx + dy*dy + dz*dz > 0.04f) {
+                            tr.push_back({ active.step_idx, e.p0 });
+                            if (tr.size() > kMaxTrailPts) tr.pop_front();
+                        }
+                    }
+                }
             }
             ++frames_rx;
         }
         return true;
     }
 
-    size_t current_frame_idx() const {
-        if (history.empty()) return 0;
-        double clamped = std::max(0.0, std::min(playhead, static_cast<double>(history.size() - 1)));
-        return static_cast<size_t>(clamped + 0.5);
-    }
-
-    void scrub_to_mouse_x(int mx) {
-        if (history.empty()) return;
-        float bar_x = 18.0f;
-        float bar_w = std::max(100.0f, static_cast<float>(width) - 36.0f);
-        float u = (static_cast<float>(mx) - bar_x) / bar_w;
-        u = std::max(0.0f, std::min(1.0f, u));
-        playhead = static_cast<double>(u) * static_cast<double>(history.size() - 1);
-        follow_live = (u >= 0.995f && !paused);
-    }
-
-    void draw_hud_overlay(const VizFrame& cur, size_t cur_idx) {
+    void draw_hud_overlay(const VizFrame& cur) {
         if (!show_hud) return;
 
         glDisable(GL_LIGHTING);
@@ -640,17 +649,16 @@ struct OpenGlRoboticsViz {
         draw_hud_rect(px, py, pw, ph, 0.04f, 0.07f, 0.13f, 0.82f);
         draw_hud_border(px, py, pw, ph, 0.22f, 0.35f, 0.52f, 0.85f);
 
-        // Status pill (LIVE / PAUSED / REPLAY)
         char mode_buf[32];
         float mr = 0.15f, mg = 0.85f, mb = 0.52f;
         if (paused) {
-            std::snprintf(mode_buf, sizeof(mode_buf), "PAUSED");
+            std::snprintf(mode_buf, sizeof(mode_buf), "SIM PAUSED");
             mr = 0.96f; mg = 0.68f; mb = 0.14f;
-        } else if (!follow_live) {
-            std::snprintf(mode_buf, sizeof(mode_buf), "REPLAY %.2fX", kSpeeds[speed_idx]);
+        } else if (speed_idx != 2) {
+            std::snprintf(mode_buf, sizeof(mode_buf), "SIM %.2fX", kSpeeds[speed_idx]);
             mr = 0.22f; mg = 0.76f; mb = 0.98f;
         } else {
-            std::snprintf(mode_buf, sizeof(mode_buf), "LIVE %.2fX", kSpeeds[speed_idx]);
+            std::snprintf(mode_buf, sizeof(mode_buf), "SIM 1.00X");
         }
         draw_hud_rect(px + 10.0f, py + 10.0f, 136.0f, 22.0f, mr * 0.25f, mg * 0.25f, mb * 0.25f, 0.95f);
         draw_hud_border(px + 10.0f, py + 10.0f, 136.0f, 22.0f, mr, mg, mb, 0.95f);
@@ -672,37 +680,21 @@ struct OpenGlRoboticsViz {
         }
         draw_hud_text(px + 12.0f, py + 42.0f, 1.5f, pov_buf, 0.65f, 0.82f, 0.95f, 0.95f);
 
-        // --- BOTTOM HOTKEY LEGEND + CLICKABLE DVR TIMELINE BAR ---
-        const float bh = 74.0f;
+        // --- BOTTOM HOTKEY LEGEND PANEL ---
+        const float bh = 54.0f;
         const float by = static_cast<float>(height) - bh - 12.0f;
         const float bx = 14.0f;
         const float bw = static_cast<float>(width) - 28.0f;
         draw_hud_rect(bx, by, bw, bh, 0.04f, 0.07f, 0.13f, 0.84f);
         draw_hud_border(bx, by, bw, bh, 0.22f, 0.35f, 0.52f, 0.85f);
 
-        // Timeline scrubber track
-        const float tx = bx + 12.0f;
-        const float ty = by + 12.0f;
-        const float tw = std::max(80.0f, bw - 24.0f);
-        const float th = 10.0f;
-        draw_hud_rect(tx, ty, tw, th, 0.12f, 0.17f, 0.26f, 0.95f);
-
-        float frac = (history.size() > 1)
-            ? static_cast<float>(cur_idx) / static_cast<float>(history.size() - 1)
-            : 1.0f;
-        draw_hud_rect(tx, ty, tw * frac, th, mr, mg, mb, 0.85f);
-        // Playhead knob
-        float kx = tx + tw * frac;
-        draw_hud_rect(kx - 3.0f, ty - 3.0f, 6.0f, th + 6.0f, 1.0f, 1.0f, 1.0f, 0.98f);
-
-        // Hotkey legend lines (two crisp rows)
         draw_hud_text(
-            bx + 12.0f, by + 32.0f, 1.55f,
+            bx + 12.0f, by + 11.0f, 1.55f,
             "[1-6] DRONE POV   [0] ALL   [L] LIDAR   [P] PERCEIVED   [G] TRUTH   [V] PLANS   [H] HUD   [R] RESET CAM",
             0.84f, 0.90f, 0.96f, 0.96f
         );
         draw_hud_text(
-            bx + 12.0f, by + 51.0f, 1.55f,
+            bx + 12.0f, by + 31.0f, 1.55f,
             "[SPACE] PAUSE SIM   [> STEP]  [< / B] REWIND SIM   [[ / ]] SIM SPEED (0.25X-4X)   [X] RESET SIM   [ENTER] 1X LIVE",
             0.60f, 0.82f, 0.98f, 0.95f
         );
@@ -721,7 +713,7 @@ struct OpenGlRoboticsViz {
             title, sizeof(title),
             "ccc Swarm Perception | t=%.1fs | MinSep=%.2fm | Col=%u | %s | Speed=%.2fx | %s",
             cur.sim_time_s, cur.min_sep_m, cur.collisions,
-            paused ? "PAUSED" : (follow_live ? "LIVE" : "REPLAY"),
+            paused ? "PAUSED" : "RUNNING",
             kSpeeds[speed_idx],
             (focus_agent < 0) ? "ALL SWARM" : "DRONE POV"
         );
@@ -732,16 +724,6 @@ struct OpenGlRoboticsViz {
         ensure_gl_init(ctx);
         if (!gl_ready || window_closed) return;
 
-        // Advance playback head when in REPLAY mode (not paused & not pinned to live)
-        if (!paused && !follow_live && !history.empty()) {
-            // Sim streams viz at ~25 Hz, viz ticks at 60 Hz -> 25/60 = 0.4167 frames/tick at 1.0x
-            playhead += (25.0 / 60.0) * static_cast<double>(kSpeeds[speed_idx]);
-            if (playhead >= static_cast<double>(history.size() - 1)) {
-                playhead = static_cast<double>(history.size() - 1);
-                follow_live = true;
-            }
-        }
-
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
@@ -750,28 +732,13 @@ struct OpenGlRoboticsViz {
                 width = ev.window.data1;
                 height = ev.window.data2;
             } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                if (ev.button.button == SDL_BUTTON_LEFT) {
-                    // Check if click landed on the bottom DVR timeline bar
-                    float bar_top = static_cast<float>(height) - 86.0f;
-                    float bar_bot = static_cast<float>(height) - 52.0f;
-                    if (show_hud && ev.button.y >= bar_top && ev.button.y <= bar_bot) {
-                        dragging_timeline = true;
-                        scrub_to_mouse_x(ev.button.x);
-                    } else {
-                        dragging_orbit = true;
-                    }
-                }
+                if (ev.button.button == SDL_BUTTON_LEFT)  dragging_orbit = true;
                 if (ev.button.button == SDL_BUTTON_RIGHT) dragging_pan = true;
             } else if (ev.type == SDL_MOUSEBUTTONUP) {
-                if (ev.button.button == SDL_BUTTON_LEFT) {
-                    dragging_orbit = false;
-                    dragging_timeline = false;
-                }
+                if (ev.button.button == SDL_BUTTON_LEFT)  dragging_orbit = false;
                 if (ev.button.button == SDL_BUTTON_RIGHT) dragging_pan = false;
             } else if (ev.type == SDL_MOUSEMOTION) {
-                if (dragging_timeline) {
-                    scrub_to_mouse_x(ev.motion.x);
-                } else if (dragging_orbit) {
+                if (dragging_orbit) {
                     cam_yaw -= ev.motion.xrel * 0.007f;
                     cam_pitch += ev.motion.yrel * 0.007f;
                     if (cam_pitch > 1.48f) cam_pitch = 1.48f;
@@ -795,60 +762,25 @@ struct OpenGlRoboticsViz {
                 else if (k == SDLK_h) show_hud = !show_hud;
                 else if (k == SDLK_SPACE) {
                     paused = !paused;
-                    if (sim_ctrl.valid()) {
-                        follow_live = true;
-                        send_sim_playback();
-                    } else if (!paused && !history.empty() && playhead >= static_cast<double>(history.size() - 2)) {
-                        follow_live = true;
-                    }
+                    send_sim_playback();
                 } else if (k == SDLK_LEFT) {
-                    if (sim_ctrl.valid()) {
-                        follow_live = true;
-                        send_sim_rewind(0.75f);
-                    } else {
-                        follow_live = false;
-                        playhead = std::max(0.0, playhead - (paused ? 1.0 : 12.0));
-                    }
+                    send_sim_rewind(0.75f);
                 } else if (k == SDLK_RIGHT) {
-                    if (sim_ctrl.valid()) {
-                        if (paused) send_sim_step(4u); // Step real sim by 0.04s
-                    } else if (!history.empty()) {
-                        playhead = std::min(static_cast<double>(history.size() - 1), playhead + (paused ? 1.0 : 12.0));
-                        if (playhead >= static_cast<double>(history.size() - 1) && !paused) follow_live = true;
-                    }
+                    if (paused) send_sim_step(4u);
                 } else if (k == SDLK_b || k == SDLK_BACKSPACE) {
-                    if (sim_ctrl.valid()) {
-                        follow_live = true;
-                        send_sim_rewind(3.0f);
-                    } else {
-                        follow_live = false;
-                        playhead = std::max(0.0, playhead - 75.0);
-                    }
+                    send_sim_rewind(3.0f);
                 } else if (k == SDLK_x) {
-                    if (sim_ctrl.valid()) {
-                        follow_live = true;
-                        send_sim_reset();
-                    }
+                    send_sim_reset();
                 } else if (k == SDLK_LEFTBRACKET || k == SDLK_MINUS) {
                     if (speed_idx > 0) --speed_idx;
-                    if (sim_ctrl.valid()) {
-                        follow_live = true;
-                        send_sim_playback();
-                    } else if (speed_idx < 2) {
-                        follow_live = false;
-                    }
+                    send_sim_playback();
                 } else if (k == SDLK_RIGHTBRACKET || k == SDLK_EQUALS) {
                     if (speed_idx < 4) ++speed_idx;
-                    if (sim_ctrl.valid()) {
-                        follow_live = true;
-                        send_sim_playback();
-                    }
+                    send_sim_playback();
                 } else if (k == SDLK_RETURN || k == SDLK_END) {
                     paused = false;
-                    follow_live = true;
                     speed_idx = 2;
-                    if (sim_ctrl.valid()) send_sim_playback();
-                    if (!history.empty()) playhead = static_cast<double>(history.size() - 1);
+                    send_sim_playback();
                 } else if (k == SDLK_r) {
                     cam_yaw = -0.75f; cam_pitch = 0.62f; cam_dist = 22.0f;
                     target_x = 0.0f; target_y = 0.0f; target_z = 2.0f;
@@ -858,7 +790,7 @@ struct OpenGlRoboticsViz {
                     cam_dist = 22.0f;
                 } else if (k >= SDLK_1 && k <= SDLK_8) {
                     int idx = static_cast<int>(k - SDLK_1);
-                    if (!history.empty() && idx < static_cast<int>(history[current_frame_idx()].agent_count)) {
+                    if (has_frame && idx < static_cast<int>(active.agent_count)) {
                         focus_agent = idx;
                         if (cam_dist > 14.0f) cam_dist = 11.5f;
                     }
@@ -872,13 +804,12 @@ struct OpenGlRoboticsViz {
         glViewport(0, 0, width, height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-        if (history.empty()) {
+        if (!has_frame) {
             SDL_GL_SwapWindow(window);
             return;
         }
 
-        const size_t cur_idx = current_frame_idx();
-        const VizFrame& cur = history[cur_idx];
+        const VizFrame& cur = active;
 
         if (++title_tick >= 12) {
             title_tick = 0;
@@ -943,27 +874,23 @@ struct OpenGlRoboticsViz {
             }
         }
 
-        // PASS 2: Flight trails (computed directly from history so rewind trails stay exact!) & planner segments
+        // PASS 2: Flight trails & planner segments
         glDisable(GL_LIGHTING);
         if (show_plans) {
-            size_t start_f = (cur_idx > kMaxTrailPts) ? (cur_idx - kMaxTrailPts) : 0;
             for (uint32_t i = 0; i < cur.agent_count && i < kMaxAgents; ++i) {
                 if (focus_agent >= 0 && static_cast<int>(i) != focus_agent) continue;
+                const auto& tr = trails[i];
+                if (tr.size() < 2) continue;
                 Color4f col{ 0.3f, 0.8f, 1.0f, 1.0f };
                 for (const auto& e : cur.entities) {
                     if (e.layer == 0 && e.subtype == 0 && e.id == i) { col = unpack_rgba(e.rgba); break; }
                 }
                 glLineWidth(2.0f);
                 glBegin(GL_LINE_STRIP);
-                for (size_t f = start_f; f <= cur_idx; ++f) {
-                    for (const auto& e : history[f].entities) {
-                        if (e.layer == 0 && e.subtype == 0 && e.id == i) {
-                            float a = 0.08f + 0.55f * static_cast<float>(f - start_f) / static_cast<float>(std::max<size_t>(1, cur_idx - start_f));
-                            glColor4f(col.r, col.g, col.b, a);
-                            glVertex3f(e.p0.x, e.p0.y, e.p0.z);
-                            break;
-                        }
-                    }
+                for (size_t k = 0; k < tr.size(); ++k) {
+                    float a = 0.08f + 0.55f * static_cast<float>(k) / static_cast<float>(tr.size());
+                    glColor4f(col.r, col.g, col.b, a);
+                    glVertex3f(tr[k].pos.x, tr[k].pos.y, tr[k].pos.z);
                 }
                 glEnd();
             }
@@ -1067,8 +994,8 @@ struct OpenGlRoboticsViz {
         glDepthMask(GL_TRUE);
         glLineWidth(1.0f);
 
-        // PASS 5: Crisp 2D HUD overlay with hotkey labels & clickable DVR scrubber
-        draw_hud_overlay(cur, cur_idx);
+        // PASS 5: Crisp 2D HUD overlay with hotkey labels
+        draw_hud_overlay(cur);
 
         SDL_GL_SwapWindow(window);
         ++frames_drawn;
