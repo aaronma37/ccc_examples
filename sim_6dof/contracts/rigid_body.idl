@@ -1,0 +1,24 @@
+// Layer 2 Contract: 6-DOF Rigid Body Dynamics Integrator
+contract RigidBody @ v1 {
+    opaque BodyHandle;
+
+    data BodyState {
+        stamp: TimestampNs;
+        step_idx: u32;
+        pos: Vec3f;       // World position (m)
+        vel: Vec3f;       // World linear velocity (m/s)
+        quat: Quatf;      // Body-to-world orientation quaternion (w, x, y, z)
+        omega: Vec3f;     // Body angular velocity (rad/s)
+    }
+
+    data StepWrench {
+        force_world: Vec3f;  // Net force in world frame (N)
+        torque_body: Vec3f;  // Net torque in body frame (N*m)
+        dt_s: f32;           // Integration timestep (s)
+    }
+
+    interface IRigidBody6Dof {
+        fn get_state(self: BodyHandle, out_state: mut BodyState) -> bool;
+        fn step(self: BodyHandle, wrench: StepWrench) -> bool;
+    }
+}

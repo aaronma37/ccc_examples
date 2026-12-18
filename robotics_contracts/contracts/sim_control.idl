@@ -1,0 +1,21 @@
+// Layer 2 Contract: Generic Cross-Thread Simulation Playback Control
+contract SimControl @ v1 {
+    opaque ControlHandle;
+
+    // action:
+    //   0 = SET_PLAYBACK (paused: 0/1, speed_scale: 0.25 .. 4.0)
+    //   1 = STEP_ONCE    (advance simulation by `param` ticks while paused)
+    //   2 = REWIND       (rewind simulation state by `speed_scale` seconds)
+    //   3 = RESET        (reset simulation to t = 0)
+    data SimControlCmd {
+        stamp: TimestampNs;
+        action: u32;
+        paused: u32;
+        param: u32;
+        speed_scale: f32;
+    }
+
+    interface ISimControlSink {
+        fn on_control(self: ControlHandle, cmd: SimControlCmd) -> bool;
+    }
+}

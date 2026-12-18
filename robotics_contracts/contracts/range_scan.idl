@@ -1,0 +1,26 @@
+// Layer 2 Contract: Generic 3D Range / LiDAR Sensor Scan
+contract RangeScan @ v1 {
+    opaque ScannerHandle;
+
+    data ScanHeader {
+        stamp: TimestampNs;
+        agent_id: u32;
+        ray_count: u32;
+        sensor_pos: Vec3f;
+        max_range_m: f32;
+    }
+
+    // hit_kind: 0 = none, 1 = static obstacle, 2 = dynamic obstacle, 3 = agent
+    data RaySample {
+        dir_world: Vec3f;
+        hit_pos: Vec3f;
+        range_m: f32;
+        hit: u32;
+        hit_kind: u32;
+    }
+
+    interface IRangeScanner {
+        fn scan_agent(self: ScannerHandle, agent_id: u32, out_header: mut ScanHeader) -> bool;
+        fn get_ray(self: ScannerHandle, agent_id: u32, ray_idx: u32, out_ray: mut RaySample) -> bool;
+    }
+}

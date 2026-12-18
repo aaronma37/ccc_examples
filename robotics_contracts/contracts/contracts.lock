@@ -1,0 +1,7 @@
+# robotics_contracts Layer 2 Contract Immutability Lockfile
+WorldScene     v1 ca51b6dbdca310c7cacf42131a0b299c51ee51d8f2380c2720d0ebce0ac32549
+RangeScan      v1 fe72d168b440ddb36b85bbb28b0f478553f7fa321d50f541738faf88e431d375
+ObstacleMap    v1 283d51cce90efd2e478bdff4b01e1fff7a4363534c260bda9eda845d41928c93
+MotionControl  v1 44978e4e435083063431f713e1fbd4de386ad58f6b7c4dc7e41886d406e30e87
+VizStream      v1 8bf88c3d03ab2d41f561430a7b7dca10199f3c984dce015c322f9faf32d50671
+SimControl     v1 bd55ff725dd301f8e42de1c47a23cef93fc5cff551b5a1d847d3d0c2a14fc1e9

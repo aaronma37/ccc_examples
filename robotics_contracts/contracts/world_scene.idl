@@ -1,0 +1,53 @@
+// Layer 2 Contract: Generic 3D Multi-Agent World & Obstacle Simulation
+contract WorldScene @ v1 {
+    opaque WorldHandle;
+
+    data WorldCounts {
+        agent_count: u32;
+        obstacle_count: u32;
+        step_idx: u32;
+        collision_count: u32;
+    }
+
+    data AgentState {
+        stamp: TimestampNs;
+        agent_id: u32;
+        pos: Vec3f;
+        vel: Vec3f;
+        quat: Quatf;
+        omega: Vec3f;
+        goal_pos: Vec3f;
+        radius_m: f32;
+        max_speed_mps: f32;
+        max_accel_mps2: f32;
+    }
+
+    // shape_type: 0 = cylinder (half_extents.x=radius, .z=half_height),
+    //             1 = sphere   (half_extents.x=radius),
+    //             2 = box      (half_extents=hx,hy,hz)
+    data WorldObstacle {
+        obstacle_id: u32;
+        shape_type: u32;
+        is_dynamic: u32;
+        pos: Vec3f;
+        vel: Vec3f;
+        half_extents: Vec3f;
+    }
+
+    data AgentControl {
+        agent_id: u32;
+        vel_des: Vec3f;
+        accel_ff: Vec3f;
+        yaw_des: f32;
+    }
+
+    interface IWorldSim {
+        fn get_counts(self: WorldHandle, out_counts: mut WorldCounts) -> bool;
+        fn get_agent(self: WorldHandle, agent_id: u32, out_agent: mut AgentState) -> bool;
+        fn get_obstacle(self: WorldHandle, obstacle_idx: u32, out_obs: mut WorldObstacle) -> bool;
+        fn apply_control(self: WorldHandle, cmd: AgentControl) -> bool;
+        fn step(self: WorldHandle, dt_s: f32) -> bool;
+        fn rewind_seconds(self: WorldHandle, seconds: f32) -> bool;
+        fn reset_world(self: WorldHandle) -> bool;
+    }
+}

@@ -1,0 +1,48 @@
+// Layer 2 Contract: Generic 3D Local Motion & Collision Avoidance Control
+contract MotionControl @ v1 {
+    opaque NavHandle;
+
+    data NavAgentInput {
+        stamp: TimestampNs;
+        agent_id: u32;
+        pos: Vec3f;
+        vel: Vec3f;
+        goal_pos: Vec3f;
+        radius_m: f32;
+        max_speed_mps: f32;
+        max_accel_mps2: f32;
+        dt_s: f32;
+    }
+
+    data NavObstacleInput {
+        track_id: u32;
+        is_agent: u32;
+        pos: Vec3f;
+        vel: Vec3f;
+        radius_m: f32;
+        height_m: f32;
+        confidence: f32;
+    }
+
+    data NavCommand {
+        agent_id: u32;
+        vel_des: Vec3f;
+        accel_ff: Vec3f;
+        yaw_des: f32;
+        min_clearance_m: f32;
+        in_avoidance: u32;
+        rollout_count: u32;
+    }
+
+    data RolloutPoint {
+        pos: Vec3f;
+        t_s: f32;
+    }
+
+    interface ILocalNavigator {
+        fn begin_agent(self: NavHandle, input: NavAgentInput) -> bool;
+        fn push_obstacle(self: NavHandle, agent_id: u32, obs: NavObstacleInput) -> bool;
+        fn compute_command(self: NavHandle, agent_id: u32, out_cmd: mut NavCommand) -> bool;
+        fn get_rollout_point(self: NavHandle, agent_id: u32, idx: u32, out_pt: mut RolloutPoint) -> bool;
+    }
+}

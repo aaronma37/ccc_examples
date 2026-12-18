@@ -1,0 +1,38 @@
+// Layer 2 Contract: Generic 3D Perceived Obstacle & Agent Track Map
+contract ObstacleMap @ v1 {
+    opaque PerceptionHandle;
+
+    data RayInput {
+        stamp: TimestampNs;
+        agent_id: u32;
+        sensor_pos: Vec3f;
+        hit_pos: Vec3f;
+        range_m: f32;
+        hit: u32;
+        hit_kind: u32;
+    }
+
+    data PerceivedTrack {
+        track_id: u32;
+        is_agent: u32;
+        pos: Vec3f;
+        vel: Vec3f;
+        radius_m: f32;
+        height_m: f32;
+        confidence: f32;
+    }
+
+    data MapSummary {
+        stamp: TimestampNs;
+        agent_id: u32;
+        track_count: u32;
+    }
+
+    interface IObstaclePerception {
+        fn begin_scan(self: PerceptionHandle, agent_id: u32, stamp: TimestampNs, dt_s: f32) -> bool;
+        fn push_ray(self: PerceptionHandle, ray: RayInput) -> bool;
+        fn end_scan(self: PerceptionHandle, agent_id: u32) -> bool;
+        fn get_summary(self: PerceptionHandle, agent_id: u32, out_summary: mut MapSummary) -> bool;
+        fn get_track(self: PerceptionHandle, agent_id: u32, track_idx: u32, out_track: mut PerceivedTrack) -> bool;
+    }
+}

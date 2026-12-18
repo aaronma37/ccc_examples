@@ -1,0 +1,30 @@
+// Layer 2 Contract: Generic Cross-Thread 3D Robotics Visualization Stream
+contract VizStream @ v1 {
+    opaque VizHandle;
+
+    // Tagged flat POD packet for lock-free SPSC streaming to any 3D visualizer.
+    // kind:
+    //   0 = BEGIN_FRAME (id=step_idx, p0=(sim_time_s, min_sep_m, collisions), flags=active_tracks, subtype=agent_count)
+    //   1 = ENTITY      (id=entity_id, subtype=0:quad/1:cyl/2:sphere/3:box/4:goal, layer=0:truth/1:perceived,
+    //                    p0=pos, p1=scale_or_vel, q0=quat, rgba=0xRRGGBBAA, f0=confidence_or_spin, flags=owner_id)
+    //   2 = RAY         (id=owner_id, subtype=hit_kind, p0=origin, p1=endpoint, f0=range_m, flags=hit)
+    //   3 = SEGMENT     (id=owner_id, subtype=0:trail/1:plan/2:avoid_link/3:vel_vec, p0=start, p1=end, rgba, f0=width)
+    //   4 = END_FRAME   (id=step_idx)
+    data VizPacket {
+        stamp: TimestampNs;
+        kind: u32;
+        id: u32;
+        subtype: u32;
+        layer: u32;
+        flags: u32;
+        rgba: u32;
+        f0: f32;
+        p0: Vec3f;
+        p1: Vec3f;
+        q0: Quatf;
+    }
+
+    interface IVizSink {
+        fn on_packet(self: VizHandle, pkt: VizPacket) -> bool;
+    }
+}

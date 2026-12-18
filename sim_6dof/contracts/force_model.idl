@@ -1,0 +1,21 @@
+// Layer 2 Contract: 6-DOF Force & Torque Environment/Actuator Model
+contract ForceModel @ v1 {
+    opaque ForceHandle;
+
+    data KinematicsSample {
+        stamp: TimestampNs;
+        pos: Vec3f;
+        vel: Vec3f;
+        quat: Quatf;
+        omega: Vec3f;
+    }
+
+    data WrenchOut {
+        force_world: Vec3f;
+        torque_body: Vec3f;
+    }
+
+    interface IForceModel {
+        fn compute_wrench(self: ForceHandle, kin: KinematicsSample, out_wrench: mut WrenchOut) -> bool;
+    }
+}

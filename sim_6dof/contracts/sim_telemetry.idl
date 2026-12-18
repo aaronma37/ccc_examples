@@ -1,0 +1,17 @@
+// Layer 2 Contract: 6-DOF Simulation Telemetry Sink (Cross-Thread Async Bridged)
+contract SimTelemetry @ v1 {
+    opaque TelemetryHandle;
+
+    data StateFrame {
+        stamp: TimestampNs;
+        step_idx: u32;
+        pos: Vec3f;
+        vel: Vec3f;
+        quat: Quatf;
+        omega: Vec3f;
+    }
+
+    interface ISimTelemetrySink {
+        fn on_state(self: TelemetryHandle, frame: StateFrame) -> bool;
+    }
+}

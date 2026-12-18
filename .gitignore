@@ -1,0 +1,15 @@
+# Build directories
+build/
+**/build/
+
+# Compiled artifacts & snapshots
+*.o
+*.a
+*.so
+*.snap
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*~
