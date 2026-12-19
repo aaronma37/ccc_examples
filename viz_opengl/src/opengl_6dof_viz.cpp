@@ -129,7 +129,6 @@ struct OpenGl6DofViz {
     bool headless = false;
     bool follow_camera = true;
 
-    bool gl_attempted = false;
     bool gl_ready = false;
     bool window_closed = false;
     SDL_Window* window = nullptr;
@@ -177,9 +176,8 @@ struct OpenGl6DofViz {
         return true;
     }
 
-    void ensure_gl_init(ccc::Context& ctx) {
-        if (gl_attempted || headless) return;
-        gl_attempted = true;
+    void on_thread_start(ccc::Context& ctx) {
+        if (headless) return;
 
         if (SDL_Init(SDL_INIT_VIDEO) != 0) {
             ctx.warn("SDL_Init(VIDEO) failed; falling back to headless mode");
@@ -214,8 +212,7 @@ struct OpenGl6DofViz {
         ctx.info("OpenGL 6-DOF visualizer window opened");
     }
 
-    void tick(ccc::Context& ctx) {
-        ensure_gl_init(ctx);
+    void tick(ccc::Context&) {
         if (!gl_ready || window_closed) return;
 
         SDL_Event ev;
@@ -314,7 +311,7 @@ struct OpenGl6DofViz {
         ++frames_rendered;
     }
 
-    void shutdown(ccc::Context& ctx) {
+    void on_thread_stop(ccc::Context&) {
         if (gl_ctx) {
             SDL_GL_DeleteContext(gl_ctx);
             gl_ctx = nullptr;
@@ -327,6 +324,9 @@ struct OpenGl6DofViz {
             SDL_Quit();
             gl_ready = false;
         }
+    }
+
+    void shutdown(ccc::Context& ctx) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "viz shutdown (rx_states=%u, gl_frames=%u)",
                       frames_received, frames_rendered);

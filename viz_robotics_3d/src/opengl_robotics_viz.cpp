@@ -416,7 +416,7 @@ struct OpenGlRoboticsViz {
     static constexpr auto interfaces() {
         return ccc::interfaces(
             ccc::provides("sink_api", VIZ_STREAM_V1_CONTRACT_REF),
-            ccc::uses("sim_ctrl", SIM_CONTROL_V1_CONTRACT_REF)
+            ccc::uses_optional("sim_ctrl", SIM_CONTROL_V1_CONTRACT_REF)
         );
     }
 
@@ -426,7 +426,6 @@ struct OpenGlRoboticsViz {
     SDL_Window* window = nullptr;
     SDL_GLContext gl_ctx = nullptr;
     bool headless = false;
-    bool gl_attempted = false;
     bool gl_ready = false;
     bool window_closed = false;
     int width = 1280;
@@ -524,9 +523,8 @@ struct OpenGlRoboticsViz {
         (void)sim_ctrl.on_control(cmd);
     }
 
-    void ensure_gl_init(ccc::Context& ctx) {
-        if (gl_attempted || headless) return;
-        gl_attempted = true;
+    void on_thread_start(ccc::Context& ctx) {
+        if (headless) return;
 
         if (SDL_Init(SDL_INIT_VIDEO) != 0) {
             ctx.warn("SDL_Init(VIDEO) failed; falling back to headless mode");
@@ -721,7 +719,6 @@ struct OpenGlRoboticsViz {
     }
 
     void tick(ccc::Context& ctx) {
-        ensure_gl_init(ctx);
         if (!gl_ready || window_closed) return;
 
         SDL_Event ev;
@@ -1001,10 +998,13 @@ struct OpenGlRoboticsViz {
         ++frames_drawn;
     }
 
-    void shutdown(ccc::Context& ctx) {
+    void on_thread_stop(ccc::Context&) {
         if (gl_ctx) { SDL_GL_DeleteContext(gl_ctx); gl_ctx = nullptr; }
         if (window) { SDL_DestroyWindow(window); window = nullptr; }
         if (gl_ready) { SDL_Quit(); gl_ready = false; }
+    }
+
+    void shutdown(ccc::Context& ctx) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "viz_robotics_3d shutdown (rx_frames=%u, drawn=%u)",
                       frames_rx, frames_drawn);
