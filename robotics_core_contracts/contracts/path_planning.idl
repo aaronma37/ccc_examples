@@ -1,0 +1,66 @@
+// Layer 2 Canonical Contract: Geometric Path Planning (Start -> Goal in C-Space)
+// CONOPS-agnostic global/geometric planner interface. Providers (A*, Dijkstra,
+// Theta*, RRT, RRT*, PRM, ...) consume a ConfigSpace@v1 IConfigSpace wire and emit a
+// collision-free, untimed waypoint path. Time parameterization is a separate concern
+// (TrajectoryGeneration@v1 / MotionProfile@v1).
+//
+// Conventions:
+//   - start/goal and waypoints are dense f32 configurations of length `dim`
+//     (dim taken from the connected IConfigSpace).
+//   - get_path() writes waypoints packed row-major (waypoint_count x dim).
+//   - Deterministic: given the same C-space, request, and `seed`, a provider MUST
+//     produce the same path. Budgets are iteration-based, never wall-clock.
+//
+// algorithm_id (PlannerInfo.algorithm_id):
+//   1 = Dijkstra, 2 = A*, 3 = Weighted A*, 4 = Theta*, 10 = RRT, 11 = RRT-Connect,
+//   12 = RRT*, 20 = PRM, 21 = PRM*, >= 100 = vendor-specific.
+//
+// PlanResult.status:
+//   0 = SUCCESS, 1 = NO_PATH (search exhausted), 2 = INVALID_START, 3 = INVALID_GOAL,
+//   4 = BUDGET_EXHAUSTED, 5 = BAD_REQUEST (dims/bounds), 6 = CAPACITY_EXCEEDED.
+contract PathPlanning @ v1 {
+    opaque PlannerHandle;
+
+    data PlannerInfo {
+        algorithm_id: u32;
+        dim: u32;
+        max_waypoints: u32;
+        max_nodes: u32;
+        asymptotically_optimal: u32; // 1 => cost converges to optimum with iterations
+        resolution_complete: u32;    // 1 => lattice/grid search (complete at resolution)
+        multi_query: u32;            // 1 => roadmap reused across plan() calls
+    }
+
+    data PlanRequest {
+        request_id: u32;
+        max_iterations: u32;   // 0 => provider default
+        goal_tolerance: f32;   // C-space distance; <= 0 => provider default
+        seed: u64;             // RNG seed for sampling-based planners
+        simplify: u32;         // 1 => post-process with collision-checked shortcutting
+    }
+
+    data PlanResult {
+        request_id: u32;
+        status: u32;
+        waypoint_count: u32;
+        path_cost: f32;        // Sum of IConfigSpace::distance along the path
+        iterations: u32;
+        nodes: u32;            // Nodes expanded (search) or vertices in tree/roadmap
+    }
+
+    interface IPathPlanner {
+        fn get_info(self: PlannerHandle, out_info: mut PlannerInfo) -> bool;
+        fn plan(
+            self: PlannerHandle,
+            start: []const f32,
+            goal: []const f32,
+            req: PlanRequest,
+            out_result: mut PlanResult
+        ) -> bool;
+        fn get_waypoint_count(self: PlannerHandle) -> u32;
+        // Returns number of waypoints written (truncated to fit out_flat).
+        fn get_path(self: PlannerHandle, out_flat: []f32) -> u32;
+        // Invalidate cached search/roadmap state (call after IObstacleWorld edits).
+        fn invalidate(self: PlannerHandle) -> bool;
+    }
+}

@@ -1,0 +1,44 @@
+// Layer 2 Contract: Cross-Thread 3D Articulated Arm Visualization Stream
+contract ArmVizStream @ v1 {
+    opaque ArmVizHandle;
+
+    data ArmPoseViz {
+        agent_id: u32;
+        q: f32[7];
+        base_pos: Vec3f;
+        base_yaw: f32;
+        target_pos: Vec3f;
+        fitness: f32;
+        min_clearance_m: f32;
+        in_fallback: u8;
+        at_goal: u8;
+    }
+
+    data ArmObstacleViz {
+        p0: Vec3f;
+        p1: Vec3f;
+        radius: f32;
+        kind: u32; // 0 = table/static, 1 = moving gantry, 2 = pillar
+    }
+
+    data ArmVizFrame {
+        stamp: TimestampNs;
+        step_idx: u32;
+        sim_time_s: f32;
+        agent_count: u32;
+        obstacle_count: u32;
+        collision_count: u32;
+        arms_at_goal: u32;
+        min_clearance_m: f32;
+        gpu_dispatch_ms: f32;
+        rollouts_per_sec: f32;
+        planner_mode: u32; // 0 = Wave32 RHEA, 1 = IK/APF Baseline
+        watchdog_trips: u32;
+        arms: ArmPoseViz[64];
+        obstacles: ArmObstacleViz[16];
+    }
+
+    interface IArmVizSink {
+        fn on_frame(self: ArmVizHandle, frame: ArmVizFrame) -> bool;
+    }
+}

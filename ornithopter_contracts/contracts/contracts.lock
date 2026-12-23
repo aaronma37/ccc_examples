@@ -1,0 +1,5 @@
+# ccc Layer 2 Contract Immutability Lockfile
+# Format: <ContractName> <version> <canonical_ast_sha256>
+# Modifying an existing locked contract in place fails ccc_idl compilation immediately.
+OrnithopterSim v1 2c7fc64d4f97dc7ec5c102ed7b49efc0e36abb5e2b576ace4596d5a1cee6804c
+OrnithopterUi  v1 9899d37d6e7ca8526a0521315caaed66d4b3e73d734f1e10db227908699f8a2b

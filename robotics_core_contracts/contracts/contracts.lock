@@ -1,0 +1,17 @@
+# ccc Layer 2 Contract Immutability Lockfile
+# Format: <ContractName> <version> <canonical_ast_sha256>
+# Modifying an existing locked contract in place fails ccc_idl compilation immediately.
+AxisControl          v1 3d0247379933b2df556cb92cf76760f0d88cba8f98955e5c845e9c06fcf6a4f0
+ConfigSpace          v1 9332bbb48c8efaf52cf280b49cf82fc079b217979c9a5a57667fecb9b0197924
+Diagnostics          v1 4d5b08d058aec28aafae14b494780b4359283d4572d154a9ad167d7952725136
+FeedbackControl      v1 92eac5b90e17b1642eee11c13ff916642aab9e29c80e0dd122cdcc223ee3b44b
+MotionProfile        v1 db3235bc482bef2e0fea2b75ef5b90c8ed2d14f8a2c60c48b6f9d0cca9bf7e86
+PathPlanning         v1 9b3fd7d9131d04444bfbdc0054c884705282b7dee45bc694b3b87342919a904e
+PathTracking         v1 0672d6d0f4df128dc6399b46863151db34708599c6816f42650b33f4b28ee267
+SafetyMonitor        v1 e6d29d9db26e27b6f853b70fdce4d1e896a99e8eee20781745e29438ee138ea2
+SignalFilter         v1 51b5ebf268c89bf04e7b82a943c5189db95963006e2ecc5cbf46b51d93926155
+StateEstimate        v1 e351383184794a4c2447311bb6d1e58499d5ab230a3515c4edb469200bd55c32
+StateFilter          v1 814e7689df3484a3051af2cef649e347fbe6c91397a7e99625f1eaa63f626c5a
+SystemModel          v1 fcd607053c4956ed16f96f27ddc9f526b30055124ef15ce6531068834f09c255
+TrajectoryGeneration v1 5ddc84b34e6e999e45c75e56689782c3c1b89ebf527bb9e243f61cb5f556698f
+TransformTree        v1 d75264c5ea07a0b6e07c4d9e32fdeb75eed06d713cbd97c9a61c079e1fe05d8e

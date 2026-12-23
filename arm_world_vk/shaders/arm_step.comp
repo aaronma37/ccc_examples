@@ -1,0 +1,245 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuArmState {
+    vec4 q0_3;
+    vec4 q4_6_yaw;
+    vec4 qd0_3;
+    vec4 qd4_6_flags;
+    vec4 base_pos_r;
+    vec4 target_pos;
+    vec4 ee_pos_dist;
+    vec4 metrics;
+};
+
+struct GpuObstacle {
+    vec4 p0_r;
+    vec4 p1_kind;
+};
+
+struct GpuArmCmd {
+    vec4 qd_des0_3;
+    vec4 qd_des4_6_fit;
+    vec4 clearance_flags;
+};
+
+layout(std430, binding = 0) buffer ArmsBuf {
+    GpuArmState arms[];
+};
+
+layout(std430, binding = 1) readonly buffer ObstaclesBuf {
+    GpuObstacle obstacles[];
+};
+
+layout(std430, binding = 2) readonly buffer CmdsBuf {
+    GpuArmCmd cmds[];
+};
+
+layout(push_constant) uniform StepPC {
+    uint agent_count;
+    uint obstacle_count;
+    float dt_s;
+    float sim_time_s;
+    uint scenario;
+    uint auto_swap;
+} pc;
+
+const float L0 = 0.24;
+const float L1 = 0.36;
+const float L2 = 0.34;
+const float L3 = 0.22;
+const float L4 = 0.10;
+
+const float R1 = 0.048;
+const float R2 = 0.042;
+const float R3 = 0.036;
+const float R4 = 0.032;
+
+const float Q_LIM[7] = float[7](2.9, 1.85, 2.9, 2.15, 2.9, 2.05, 3.0);
+const float MAX_QD = 2.4;
+const float MAX_QDD = 12.0;
+
+mat3 rot_z(float a) {
+    float c = cos(a), s = sin(a);
+    return mat3(
+        c, s, 0.0,
+       -s, c, 0.0,
+        0.0, 0.0, 1.0
+    );
+}
+
+mat3 rot_y(float a) {
+    float c = cos(a), s = sin(a);
+    return mat3(
+        c, 0.0, -s,
+        0.0, 1.0, 0.0,
+        s, 0.0, c
+    );
+}
+
+// Compute 5 world-space joint keypoints: p0 (shoulder), p1 (elbow), p2 (wrist), p3 (flange), p4 (EE)
+void compute_fk(vec3 base_pos, float base_yaw, float q[7], out vec3 pts[5]) {
+    vec3 p = base_pos + vec3(0.0, 0.0, L0);
+    pts[0] = p;
+    mat3 R = rot_z(base_yaw + q[0]) * rot_y(q[1]);
+    p += R * vec3(0.0, 0.0, L1);
+    pts[1] = p;
+    R = R * rot_z(q[2]) * rot_y(q[3]);
+    p += R * vec3(0.0, 0.0, L2);
+    pts[2] = p;
+    R = R * rot_z(q[4]) * rot_y(q[5]);
+    p += R * vec3(0.0, 0.0, L3);
+    pts[3] = p;
+    R = R * rot_z(q[6]);
+    p += R * vec3(0.0, 0.0, L4);
+    pts[4] = p;
+}
+
+float seg_seg_dist(vec3 p1, vec3 q1, vec3 p2, vec3 q2) {
+    vec3 d1 = q1 - p1;
+    vec3 d2 = q2 - p2;
+    vec3 r = p1 - p2;
+    float a = dot(d1, d1);
+    float e = dot(d2, d2);
+    float f = dot(d2, r);
+    float s, t;
+    if (a <= 1e-6 && e <= 1e-6) {
+        return length(r);
+    }
+    if (a <= 1e-6) {
+        s = 0.0;
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        float c = dot(d1, r);
+        if (e <= 1e-6) {
+            t = 0.0;
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            float b = dot(d1, d2);
+            float denom = a * e - b * b;
+            if (denom > 1e-6) {
+                s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+            } else {
+                s = 0.0;
+            }
+            t = (b * s + f) / e;
+            if (t < 0.0) {
+                t = 0.0;
+                s = clamp(-c / a, 0.0, 1.0);
+            } else if (t > 1.0) {
+                t = 1.0;
+                s = clamp((b - c) / a, 0.0, 1.0);
+            }
+        }
+    }
+    vec3 c1 = p1 + d1 * s;
+    vec3 c2 = p2 + d2 * t;
+    return length(c1 - c2);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.agent_count) return;
+
+    GpuArmState st = arms[idx];
+    GpuArmCmd cmd = cmds[idx];
+
+    float q[7];
+    float qd[7];
+    float qd_des[7];
+
+    q[0] = st.q0_3.x; q[1] = st.q0_3.y; q[2] = st.q0_3.z; q[3] = st.q0_3.w;
+    q[4] = st.q4_6_yaw.x; q[5] = st.q4_6_yaw.y; q[6] = st.q4_6_yaw.z;
+
+    qd[0] = st.qd0_3.x; qd[1] = st.qd0_3.y; qd[2] = st.qd0_3.z; qd[3] = st.qd0_3.w;
+    qd[4] = st.qd4_6_flags.x; qd[5] = st.qd4_6_flags.y; qd[6] = st.qd4_6_flags.z;
+
+    qd_des[0] = cmd.qd_des0_3.x; qd_des[1] = cmd.qd_des0_3.y;
+    qd_des[2] = cmd.qd_des0_3.z; qd_des[3] = cmd.qd_des0_3.w;
+    qd_des[4] = cmd.qd_des4_6_fit.x; qd_des[5] = cmd.qd_des4_6_fit.y; qd_des[6] = cmd.qd_des4_6_fit.z;
+
+    // Damped first-order joint velocity tracking with accel & joint-limit clamping
+    float max_dv = MAX_QDD * pc.dt_s;
+    for (int j = 0; j < 7; ++j) {
+        float target_v = clamp(qd_des[j], -MAX_QD, MAX_QD);
+        float dv = clamp(target_v - qd[j], -max_dv, max_dv);
+        qd[j] = clamp(qd[j] + dv, -MAX_QD, MAX_QD);
+        float q_next = q[j] + qd[j] * pc.dt_s;
+        if (q_next > Q_LIM[j]) { q_next = Q_LIM[j]; qd[j] = 0.0; }
+        if (q_next < -Q_LIM[j]) { q_next = -Q_LIM[j]; qd[j] = 0.0; }
+        q[j] = q_next;
+    }
+
+    vec3 pts[5];
+    compute_fk(st.base_pos_r.xyz, st.q4_6_yaw.w, q, pts);
+    vec3 ee = pts[4];
+    float goal_dist = length(ee - st.target_pos.xyz);
+
+    // Ground-truth clearance against workspace obstacles + table plane (z = 0.02)
+    float min_clr = 10.0;
+    float radii[4] = float[4](R1, R2, R3, R4);
+
+    for (int l = 0; l < 4; ++l) {
+        // Table surface clearance
+        float z_min = min(pts[l].z, pts[l + 1].z) - radii[l] - 0.02;
+        min_clr = min(min_clr, z_min);
+
+        for (uint o = 0; o < pc.obstacle_count; ++o) {
+            GpuObstacle obs = obstacles[o];
+            float d = seg_seg_dist(pts[l], pts[l + 1], obs.p0_r.xyz, obs.p1_kind.xyz) - radii[l] - obs.p0_r.w;
+            min_clr = min(min_clr, d);
+        }
+    }
+
+    // Check clearance against nearby neighbor arms (bounded bounding-sphere prefilter)
+    uint check_cap = min(pc.agent_count, 64u);
+    if (pc.agent_count <= 64u) {
+        for (uint other = 0; other < check_cap; ++other) {
+            if (other == idx) continue;
+            GpuArmState ost = arms[other];
+            if (length(ost.base_pos_r.xyz - st.base_pos_r.xyz) > 2.15) continue;
+            float oq[7] = float[7](
+                ost.q0_3.x, ost.q0_3.y, ost.q0_3.z, ost.q0_3.w,
+                ost.q4_6_yaw.x, ost.q4_6_yaw.y, ost.q4_6_yaw.z
+            );
+            vec3 opts[5];
+            compute_fk(ost.base_pos_r.xyz, ost.q4_6_yaw.w, oq, opts);
+            for (int l1 = 1; l1 < 4; ++l1) {
+                for (int l2 = 1; l2 < 4; ++l2) {
+                    float d = seg_seg_dist(pts[l1], pts[l1 + 1], opts[l2], opts[l2 + 1]) - radii[l1] - radii[l2];
+                    min_clr = min(min_clr, d);
+                }
+            }
+        }
+    }
+
+    float at_goal = (goal_dist < 0.085) ? 1.0 : 0.0;
+    float in_col = (min_clr < 0.0) ? 1.0 : 0.0;
+    float dwell = (at_goal > 0.5) ? (st.metrics.z + pc.dt_s) : 0.0;
+
+    // Auto-cycle pick-and-place target across the shared workspace after dwell
+    if (pc.auto_swap != 0u && dwell > 0.6) {
+        dwell = 0.0;
+        float tidx = st.target_pos.w + 1.0;
+        float ang = st.q4_6_yaw.w + 3.14159265 + 0.55 * sin(tidx * 1.7 + float(idx) * 0.9);
+        float reach = 0.58 + 0.16 * cos(tidx * 1.3 + float(idx) * 0.7);
+        float tz = 0.36 + 0.28 * fract(sin(tidx * 12.9898 + float(idx) * 78.233) * 43758.5453);
+        vec3 new_t = st.base_pos_r.xyz + vec3(cos(ang) * reach, sin(ang) * reach, tz);
+        // Pull target toward shared workspace center for active weaving
+        if (pc.scenario == 0u) {
+            new_t.xy = mix(new_t.xy, vec2(0.0, 0.0), 0.45);
+        }
+        st.target_pos = vec4(new_t, tidx);
+        at_goal = 0.0;
+    }
+
+    st.q0_3 = vec4(q[0], q[1], q[2], q[3]);
+    st.q4_6_yaw = vec4(q[4], q[5], q[6], st.q4_6_yaw.w);
+    st.qd0_3 = vec4(qd[0], qd[1], qd[2], qd[3]);
+    st.qd4_6_flags = vec4(qd[4], qd[5], qd[6], at_goal + 2.0 * in_col);
+    st.ee_pos_dist = vec4(ee, goal_dist);
+    st.metrics = vec4(min_clr, cmd.qd_des4_6_fit.w, dwell, st.metrics.w);
+
+    arms[idx] = st;
+}

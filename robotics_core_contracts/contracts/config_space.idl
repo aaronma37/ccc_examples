@@ -1,0 +1,58 @@
+// Layer 2 Canonical Contract: Configuration Space (C-Space) Validity & Metric Oracle
+// CONOPS-agnostic abstraction between motion PLANNERS and the robot/world GEOMETRY.
+// Planners (grid search, sampling-based, optimization-based) reason purely in an
+// N-dimensional configuration space q in [lower, upper]; whether q is a 2D/3D point
+// robot, an SE(2) vehicle, or a 7-DOF arm joint vector is hidden behind this contract.
+//
+// Conventions:
+//   - Configurations are dense f32 slices of length `dim`.
+//   - Bit i of `angle_mask` marks dimension i as periodic on [-pi, pi]; distance and
+//     interpolation along it use the shortest arc.
+//   - is_motion_valid() checks the straight-line (shortest-arc) segment between two
+//     configurations at the implementation's `motion_resolution` (C-space units).
+//   - clearance() returns the signed distance (workspace metres) from q to the nearest
+//     obstacle (< 0 => in collision). Returns a large positive value if unbounded.
+//
+// IObstacleWorld is an OPTIONAL editing interface for C-spaces whose obstacles live in
+// a 3D workspace (point robots, vehicles, arms via forward kinematics). For planar
+// (dim == 2) worlds, the z components of obstacle geometry are ignored.
+contract ConfigSpace @ v1 {
+    opaque CSpaceHandle;
+    opaque WorldHandle;
+
+    data CSpaceInfo {
+        dim: u32;
+        angle_mask: u32;
+        motion_resolution: f32;
+        robot_radius_m: f32;
+        obstacle_count: u32;
+    }
+
+    // Cumulative query counters, for benchmarking planners against each other.
+    data CSpaceStats {
+        state_checks: u32;
+        motion_checks: u32;
+        distance_queries: u32;
+    }
+
+    interface IConfigSpace {
+        fn get_info(self: CSpaceHandle, out_info: mut CSpaceInfo) -> bool;
+        fn get_bounds(self: CSpaceHandle, out_lower: []f32, out_upper: []f32) -> bool;
+        fn is_state_valid(self: CSpaceHandle, q: []const f32) -> bool;
+        fn is_motion_valid(self: CSpaceHandle, q_from: []const f32, q_to: []const f32) -> bool;
+        fn distance(self: CSpaceHandle, q_a: []const f32, q_b: []const f32) -> f32;
+        fn clearance(self: CSpaceHandle, q: []const f32) -> f32;
+        fn get_stats(self: CSpaceHandle, out_stats: mut CSpaceStats) -> bool;
+        fn reset_stats(self: CSpaceHandle) -> bool;
+    }
+
+    interface IObstacleWorld {
+        fn clear_obstacles(self: WorldHandle) -> bool;
+        // Axis-aligned box given by center and half-extents.
+        fn add_box(self: WorldHandle, center: Vec3f, half_extents: Vec3f) -> bool;
+        fn add_sphere(self: WorldHandle, center: Vec3f, radius_m: f32) -> bool;
+        // Inflation radius applied to all validity checks (robot footprint).
+        fn set_robot_radius(self: WorldHandle, radius_m: f32) -> bool;
+        fn get_obstacle_count(self: WorldHandle) -> u32;
+    }
+}

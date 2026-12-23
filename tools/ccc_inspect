@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""
+ccc_inspect — Topology, Contract & Plugin Config Viewer for ccc Layer 4 Lua systems.
+
+Inspects any system.lua topology together with the actual compiled Layer 3 .so
+plugins (via their exported CccPluginDescriptor ABI) to display:
+  - Threads (Hz, priority, allow_heap, deterministic)
+  - Loaded plugins per thread (memory tier, determinism tier, arena bytes, caps, config)
+  - Contracts (provides / uses / uses_optional ports, versions, SHA-256)
+  - Direct C-ABI wires vs cross-thread lock-free SPSC async bridges
+
+Usage:
+  ccc_inspect <system.lua> [--plugin-dir <dir>]... [--html <out.html>] [--json] [--no-color]
+"""
+
+import argparse
+import ctypes
+import html
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Exact C-ABI structs matching ~/.local/ccc/include/ccc/core_api.h (ABI v2)
+# ---------------------------------------------------------------------------
+class CccPortDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("dir", ctypes.c_int),
+        ("domain", ctypes.c_int),
+        ("contract_name", ctypes.c_char_p),
+        ("contract_version", ctypes.c_char_p),
+        ("contract_sha256", ctypes.c_uint8 * 32),
+        ("element_size", ctypes.c_size_t),
+        ("optional", ctypes.c_bool),
+    ]
+
+
+class CccPluginDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("abi_version", ctypes.c_uint32),
+        ("plugin_name", ctypes.c_char_p),
+        ("ports", ctypes.POINTER(CccPortDescriptor)),
+        ("port_count", ctypes.c_size_t),
+        ("memory_tier", ctypes.c_int),
+        ("determinism_tier", ctypes.c_int),
+        ("capabilities", ctypes.c_uint32),
+        ("state_arena_bytes", ctypes.c_size_t),
+        ("init", ctypes.c_void_p),
+        ("tick", ctypes.c_void_p),
+        ("shutdown", ctypes.c_void_p),
+        ("save_state", ctypes.c_void_p),
+        ("load_state", ctypes.c_void_p),
+        ("on_thread_start", ctypes.c_void_p),
+        ("on_thread_stop", ctypes.c_void_p),
+    ]
+
+
+PORT_DIR_MAP = {
+    0: "IN",
+    1: "OUT",
+    2: "USES",
+    3: "PROVIDES",
+}
+MEM_TIER_MAP = {
+    0: "STATIC_ONLY",
+    1: "INIT_ONLY",
+    2: "USES_HEAP",
+}
+DET_TIER_MAP = {
+    0: "DETERMINISTIC",
+    1: "NON_DETERMINISTIC",
+}
+CAP_BITS = [
+    (1 << 0, "VULKAN_COMPUTE"),
+    (1 << 1, "RT_THREAD"),
+    (1 << 2, "NETWORK"),
+    (1 << 3, "FILESYSTEM"),
+    (1 << 4, "DEVICE_IO"),
+    (1 << 5, "WIRE_TAP"),
+    (1 << 6, "LARGE_BINARY"),
+]
+
+# Embedded minimal Lua -> JSON serializer so any valid system.lua evaluates natively.
+LUA_TO_JSON = r"""
+local path = os.getenv("CCC_INSPECT_LUA")
+local ok, tbl = pcall(dofile, path)
+if not ok then
+    io.stderr:write("Lua error loading " .. tostring(path) .. ": " .. tostring(tbl) .. "\n")
+    os.exit(1)
+end
+
+local function escape_str(s)
+    return s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
+end
+
+local function is_array(t)
+    local max_i = 0
+    local count = 0
+    for k, _ in pairs(t) do
+        if type(k) ~= "number" or k <= 0 or math.floor(k) ~= k then
+            return false
+        end
+        if k > max_i then max_i = k end
+        count = count + 1
+    end
+    return count > 0 and max_i == count
+end
+
+local function encode(v)
+    local tv = type(v)
+    if tv == "nil" then return "null"
+    elseif tv == "boolean" then return v and "true" or "false"
+    elseif tv == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return "null" end
+        return tostring(v)
+    elseif tv == "string" then
+        return '"' .. escape_str(v) .. '"'
+    elseif tv == "table" then
+        if is_array(v) then
+            local parts = {}
+            for i = 1, #v do parts[i] = encode(v[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        else
+            local keys = {}
+            for k, _ in pairs(v) do keys[#keys + 1] = k end
+            table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+            local parts = {}
+            for _, k in ipairs(keys) do
+                parts[#parts + 1] = '"' .. escape_str(tostring(k)) .. '":' .. encode(v[k])
+            end
+            return "{" .. table.concat(parts, ",") .. "}"
+        end
+    end
+    return "null"
+end
+
+io.write(encode(tbl))
+"""
+
+
+def parse_lua_system(lua_path: Path) -> Dict[str, Any]:
+    lua_bin = "lua"
+    for cand in ("lua", "luajit", "lua5.4", "lua5.3"):
+        if subprocess.run(["which", cand], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            lua_bin = cand
+            break
+    env = os.environ.copy()
+    env["CCC_INSPECT_LUA"] = str(lua_path)
+    proc = subprocess.run(
+        [lua_bin, "-e", LUA_TO_JSON],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"Failed to parse {lua_path} with {lua_bin}")
+    return json.loads(proc.stdout)
+
+
+def find_plugin_so(plugin_ref: str, search_dirs: List[Path]) -> Optional[Path]:
+    p = Path(plugin_ref)
+    if p.is_absolute() and p.is_file():
+        return p
+    for d in search_dirs:
+        cand = d / plugin_ref
+        if cand.is_file():
+            return cand
+    return None
+
+
+def inspect_plugin_so(so_path: Path) -> Dict[str, Any]:
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib.plugin_describe
+    fn.restype = ctypes.POINTER(CccPluginDescriptor)
+    fn.argtypes = []
+    ptr = fn()
+    if not ptr:
+        raise RuntimeError(f"plugin_describe() returned NULL in {so_path}")
+    d = ptr.contents
+
+    caps = [name for bit, name in CAP_BITS if (d.capabilities & bit)]
+    ports = []
+    for i in range(d.port_count):
+        pd = d.ports[i]
+        sha = "".join(f"{pd.contract_sha256[b]:02x}" for b in range(32))
+        cname = pd.contract_name.decode("utf-8", errors="replace") if pd.contract_name else ""
+        cver = pd.contract_version.decode("utf-8", errors="replace") if pd.contract_version else ""
+        ports.append({
+            "name": pd.name.decode("utf-8", errors="replace") if pd.name else "",
+            "dir": PORT_DIR_MAP.get(pd.dir, f"DIR_{pd.dir}"),
+            "contract": f"{cname}@{cver}" if cname else "",
+            "contract_name": cname,
+            "contract_version": cver,
+            "sha256": sha,
+            "sha256_short": sha[:12],
+            "optional": bool(pd.optional),
+            "element_size": int(pd.element_size),
+        })
+
+    return {
+        "abi_version": int(d.abi_version),
+        "plugin_name": d.plugin_name.decode("utf-8", errors="replace") if d.plugin_name else so_path.stem,
+        "so_path": str(so_path),
+        "so_size_bytes": so_path.stat().st_size,
+        "memory_tier": MEM_TIER_MAP.get(d.memory_tier, f"TIER_{d.memory_tier}"),
+        "determinism_tier": DET_TIER_MAP.get(d.determinism_tier, f"DET_{d.determinism_tier}"),
+        "capabilities": caps,
+        "state_arena_bytes": int(d.state_arena_bytes),
+        "has_tick": bool(d.tick),
+        "has_save_state": bool(d.save_state),
+        "has_thread_hooks": bool(d.on_thread_start or d.on_thread_stop),
+        "ports": ports,
+    }
+
+
+def build_model(lua_path: Path, plugin_dirs: List[Path]) -> Dict[str, Any]:
+    raw = parse_lua_system(lua_path)
+    threads = raw.get("threads", [])
+    plugins_raw = raw.get("plugins", [])
+    wires_raw = raw.get("wires", [])
+
+    # Normalize wires
+    wires: List[Dict[str, Any]] = []
+    for w in wires_raw:
+        if isinstance(w, list) and len(w) >= 2:
+            src, dst = str(w[0]), str(w[1])
+            bridge, qdepth, overflow = None, None, None
+        elif isinstance(w, dict):
+            src = str(w.get("1", w.get("src", "")))
+            dst = str(w.get("2", w.get("dst", "")))
+            bridge = w.get("bridge")
+            qdepth = w.get("queue_depth")
+            overflow = w.get("overflow")
+        else:
+            continue
+        s_node, _, s_port = src.partition(".")
+        d_node, _, d_port = dst.partition(".")
+        wires.append({
+            "src": src, "dst": dst,
+            "src_node": s_node, "src_port": s_port,
+            "dst_node": d_node, "dst_port": d_port,
+            "bridge": bridge,
+            "queue_depth": qdepth,
+            "overflow": overflow,
+        })
+
+    # Inspect each plugin .so
+    plugins: List[Dict[str, Any]] = []
+    plugin_by_id: Dict[str, Dict[str, Any]] = {}
+    so_cache: Dict[str, Dict[str, Any]] = {}
+
+    for p in plugins_raw:
+        pid = str(p.get("id", ""))
+        so_ref = str(p.get("plugin", ""))
+        thread_id = str(p.get("thread", ""))
+        cfg = p.get("config") if isinstance(p.get("config"), dict) else {}
+        granted_caps = p.get("caps") if isinstance(p.get("caps"), list) else []
+        budget = p.get("budget") if isinstance(p.get("budget"), dict) else {}
+
+        so_path = find_plugin_so(so_ref, plugin_dirs)
+        meta: Optional[Dict[str, Any]] = None
+        error: Optional[str] = None
+        if so_path:
+            key = str(so_path.resolve())
+            if key not in so_cache:
+                try:
+                    so_cache[key] = inspect_plugin_so(so_path)
+                except Exception as exc:
+                    so_cache[key] = {"_error": str(exc), "so_path": str(so_path)}
+            cached = so_cache[key]
+            if "_error" in cached:
+                error = cached["_error"]
+            else:
+                meta = cached
+        else:
+            error = f"Plugin not found in search paths: {so_ref}"
+
+        entry = {
+            "id": pid,
+            "plugin": so_ref,
+            "thread": thread_id,
+            "config": cfg,
+            "granted_caps": granted_caps,
+            "budget": budget,
+            "meta": meta,
+            "error": error,
+        }
+        plugins.append(entry)
+        plugin_by_id[pid] = entry
+
+    # Annotate wires with contract & cross-thread info
+    contracts: Dict[str, Dict[str, Any]] = {}
+    wired_endpoints = set()
+    for w in wires:
+        wired_endpoints.add((w["src_node"], w["src_port"]))
+        wired_endpoints.add((w["dst_node"], w["dst_port"]))
+        sn = plugin_by_id.get(w["src_node"])
+        dn = plugin_by_id.get(w["dst_node"])
+        w["src_thread"] = sn["thread"] if sn else "?"
+        w["dst_thread"] = dn["thread"] if dn else "?"
+        w["cross_thread"] = (w["src_thread"] != w["dst_thread"]) or bool(w["bridge"])
+
+        contract = ""
+        if sn and sn["meta"]:
+            for pt in sn["meta"]["ports"]:
+                if pt["name"] == w["src_port"]:
+                    contract = pt["contract"]
+                    break
+        if not contract and dn and dn["meta"]:
+            for pt in dn["meta"]["ports"]:
+                if pt["name"] == w["dst_port"]:
+                    contract = pt["contract"]
+                    break
+        w["contract"] = contract
+
+    # Build contracts index
+    for p in plugins:
+        if not p["meta"]:
+            continue
+        for pt in p["meta"]["ports"]:
+            c = pt["contract"] or "(none)"
+            rec = contracts.setdefault(c, {
+                "contract": c,
+                "sha256_short": pt["sha256_short"],
+                "providers": [],
+                "consumers": [],
+            })
+            label = f"{p['id']}.{pt['name']}"
+            if pt["dir"] in ("PROVIDES", "OUT"):
+                rec["providers"].append(label)
+            else:
+                rec["consumers"].append(label + ("?" if pt["optional"] else ""))
+
+    total_arena = sum(
+        p["meta"]["state_arena_bytes"]
+        for p in plugins
+        if p["meta"] and p["meta"]["memory_tier"] == "STATIC_ONLY"
+    )
+
+    return {
+        "system_file": str(lua_path.resolve()),
+        "system_name": lua_path.stem,
+        "threads": threads,
+        "plugins": plugins,
+        "wires": wires,
+        "contracts": sorted(contracts.values(), key=lambda x: x["contract"]),
+        "stats": {
+            "thread_count": len(threads),
+            "plugin_count": len(plugins),
+            "wire_count": len(wires),
+            "bridge_count": sum(1 for w in wires if w["bridge"]),
+            "contract_count": len(contracts),
+            "total_static_arena_bytes": total_arena,
+        },
+        "wired_endpoints": sorted(list(wired_endpoints)),
+    }
+
+
+def fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.2f} MB"
+
+
+def render_terminal(model: Dict[str, Any], use_color: bool = True) -> str:
+    def c(code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if use_color else text
+
+    out: List[str] = []
+    st = model["stats"]
+    wired_set = {tuple(x) for x in model["wired_endpoints"]}
+
+    # Build quick lookup of wire partners per (node, port)
+    partners: Dict[Tuple[str, str], List[str]] = {}
+    for w in model["wires"]:
+        tag = f" [SPSC:{w['bridge']} q={w['queue_depth']}]" if w["bridge"] else ""
+        partners.setdefault((w["src_node"], w["src_port"]), []).append(f"-> {w['dst']}{tag}")
+        partners.setdefault((w["dst_node"], w["dst_port"]), []).append(f"<- {w['src']}{tag}")
+
+    out.append(c("1;36", f"=== CCC System Inspector: {model['system_name']} ==="))
+    out.append(f"File: {model['system_file']}")
+    out.append(
+        f"Summary: {c('1', str(st['thread_count']))} threads | "
+        f"{c('1', str(st['plugin_count']))} plugins | "
+        f"{c('1', str(st['contract_count']))} contracts | "
+        f"{c('1', str(st['wire_count']))} wires ({st['bridge_count']} SPSC bridges) | "
+        f"Static Arena: {c('1;32', fmt_bytes(st['total_static_arena_bytes']))}"
+    )
+    out.append("")
+
+    # Group plugins by thread
+    by_thread: Dict[str, List[Dict[str, Any]]] = {}
+    for p in model["plugins"]:
+        by_thread.setdefault(p["thread"], []).append(p)
+
+    for t in model["threads"]:
+        tid = str(t.get("id", ""))
+        hz = t.get("hz", 0)
+        prio = t.get("priority", 0)
+        heap = t.get("allow_heap", False)
+        det = t.get("deterministic", True)
+        heap_badge = c("33", "HEAP") if heap else c("32", "ZERO-HEAP")
+        det_badge = c("32", "DET") if det else c("35", "NON-DET")
+        out.append(
+            c("1;34", f"THREAD {tid}")
+            + f"  ({hz} Hz, prio={prio}, {heap_badge}, {det_badge})"
+        )
+
+        for p in by_thread.get(tid, []):
+            meta = p["meta"]
+            if meta:
+                tier = meta["memory_tier"]
+                tier_col = "32" if tier == "STATIC_ONLY" else ("33" if tier == "INIT_ONLY" else "35")
+                tick_tag = c("36", " [TICK]") if meta["has_tick"] else ""
+                arena_str = fmt_bytes(meta["state_arena_bytes"])
+                caps_str = f" caps={','.join(meta['capabilities'])}" if meta["capabilities"] else ""
+                out.append(
+                    f"  ├─ {c('1;37', p['id'])} ({c('36', p['plugin'])})  "
+                    f"[{c(tier_col, tier)} | {meta['determinism_tier']} | arena={arena_str}{caps_str}]{tick_tag}"
+                )
+                if p["config"]:
+                    cfg_items = ", ".join(f"{k}={json.dumps(v)}" for k, v in p["config"].items())
+                    out.append(f"  │    {c('90', 'config:')} {cfg_items}")
+                for pt in meta["ports"]:
+                    d_str = pt["dir"]
+                    d_col = "32" if d_str in ("PROVIDES", "OUT") else "33"
+                    opt_s = "?" if pt["optional"] else ""
+                    is_wired = (p["id"], pt["name"]) in wired_set
+                    conn = "  ".join(partners.get((p["id"], pt["name"]), []))
+                    if not is_wired:
+                        if d_str in ("PROVIDES", "OUT"):
+                            conn = c("90", "(unused provider)")
+                        elif pt["optional"]:
+                            conn = c("90", "(unwired optional)")
+                        else:
+                            conn = c("1;31", "(UNWIRED REQUIRED!)")
+                    out.append(
+                        f"  │    {c(d_col, f'{d_str:<8}')} {pt['name']}{opt_s:<1} "
+                        f"{c('36', pt['contract']):<34} {conn}"
+                    )
+            else:
+                out.append(f"  ├─ {c('1;31', p['id'])} ({p['plugin']})  ERROR: {p['error']}")
+        out.append("")
+
+    # Contracts summary
+    out.append(c("1;36", "=== Contracts Summary ==="))
+    for rec in model["contracts"]:
+        provs = ", ".join(rec["providers"]) or "-"
+        cons = ", ".join(rec["consumers"]) or "-"
+        cname = rec["contract"]
+        out.append(
+            f"  {c('1;36', f'{cname:<28}')} [{rec['sha256_short']}]  "
+            f"{c('32', 'PROV')}: {provs}  |  {c('33', 'USE')}: {cons}"
+        )
+    out.append("")
+    return "\n".join(out)
+
+
+def render_html(model: Dict[str, Any]) -> str:
+    data_json = json.dumps(model)
+    title = html.escape(f"ccc_inspect — {model['system_name']}")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{title}</title>
+<style>
+  :root {{
+    --bg: #0b101b; --panel: #121a2a; --card: #172236; --border: #263654;
+    --text: #e6edf7; --muted: #8ea1bd; --cyan: #38bdf8; --green: #34d399;
+    --amber: #fbbf24; --pink: #f472b6; --red: #f87171;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }}
+  header {{ padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+            display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }}
+  header h1 {{ margin: 0; font-size: 16px; color: var(--cyan); }}
+  .stats {{ display: flex; gap: 12px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }}
+  .stats b {{ color: var(--text); }}
+  .search {{ background: var(--bg); border: 1px solid var(--border); color: var(--text);
+             padding: 6px 10px; border-radius: 6px; font-family: inherit; font-size: 12px; width: 240px; }}
+  .main {{ display: flex; flex: 1; overflow: hidden; }}
+  .canvas-wrap {{ flex: 1; overflow: auto; position: relative; padding: 18px; }}
+  .lanes {{ display: flex; gap: 22px; align-items: flex-start; position: relative; z-index: 2; }}
+  .lane {{ background: rgba(18, 26, 42, 0.85); border: 1px solid var(--border); border-radius: 10px;
+           min-width: 310px; max-width: 340px; padding: 12px; }}
+  .lane-hdr {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;
+               padding-bottom: 8px; border-bottom: 1px solid var(--border); }}
+  .lane-title {{ font-weight: 700; font-size: 14px; color: var(--cyan); }}
+  .lane-meta {{ font-size: 11px; color: var(--muted); }}
+  .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+           margin-bottom: 10px; cursor: pointer; transition: border-color 0.15s, transform 0.15s, opacity 0.15s; }}
+  .card:hover {{ border-color: var(--cyan); transform: translateY(-1px); }}
+  .card.selected {{ border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }}
+  .card.dim {{ opacity: 0.28; }}
+  .card-hdr {{ display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }}
+  .card-id {{ font-weight: 700; font-size: 13px; color: #fff; }}
+  .card-so {{ font-size: 11px; color: var(--muted); }}
+  .badges {{ display: flex; gap: 5px; flex-wrap: wrap; margin: 6px 0; }}
+  .badge {{ font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #1f2e47; color: var(--text); }}
+  .b-static {{ background: rgba(52,211,153,0.16); color: var(--green); }}
+  .b-heap {{ background: rgba(244,114,182,0.16); color: var(--pink); }}
+  .b-tick {{ background: rgba(56,189,248,0.16); color: var(--cyan); }}
+  .b-cap {{ background: rgba(251,191,36,0.16); color: var(--amber); }}
+  .ports {{ font-size: 11px; margin-top: 6px; border-top: 1px dashed #24334f; padding-top: 6px; }}
+  .port-row {{ display: flex; justify-content: space-between; gap: 6px; padding: 2px 0; }}
+  .p-prov {{ color: var(--green); }}
+  .p-use {{ color: var(--amber); }}
+  .p-contract {{ color: var(--cyan); cursor: pointer; }}
+  .p-contract:hover {{ text-decoration: underline; }}
+  aside {{ width: 380px; background: var(--panel); border-left: 1px solid var(--border);
+           overflow-y: auto; padding: 14px; font-size: 12px; }}
+  aside h2 {{ margin: 0 0 10px; font-size: 14px; color: var(--amber); }}
+  aside h3 {{ margin: 14px 0 6px; font-size: 12px; color: var(--cyan); text-transform: uppercase; }}
+  .kv {{ display: grid; grid-template-columns: 125px 1fr; gap: 4px 8px; }}
+  .kv .k {{ color: var(--muted); }}
+  .wire-item {{ padding: 5px 7px; margin: 4px 0; background: var(--card); border-radius: 5px;
+                border-left: 3px solid var(--cyan); font-size: 11px; }}
+  .wire-item.bridge {{ border-left-color: var(--pink); }}
+  .chip {{ display: inline-block; padding: 3px 7px; margin: 2px; border-radius: 4px; font-size: 11px;
+           background: var(--card); border: 1px solid var(--border); cursor: pointer; }}
+  .chip.active {{ border-color: var(--cyan); color: var(--cyan); }}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>ccc_inspect &mdash; <span id="sysName"></span></h1>
+    <div class="stats" id="statsBar"></div>
+  </div>
+  <input class="search" id="searchBox" placeholder="Filter plugin, contract, or thread..." />
+</header>
+<div class="main">
+  <div class="canvas-wrap">
+    <div class="lanes" id="lanes"></div>
+  </div>
+  <aside id="inspector">
+    <h2>System Overview</h2>
+    <p style="color:var(--muted)">Click any plugin card to inspect its config, memory arena, capabilities, ports, and wires. Click a contract chip below to highlight all providers &amp; consumers.</p>
+    <h3>Contracts</h3>
+    <div id="contractChips"></div>
+    <h3>Cross-Thread SPSC Bridges</h3>
+    <div id="bridgeList"></div>
+  </aside>
+</div>
+<script>
+const MODEL = {data_json};
+document.getElementById('sysName').textContent = MODEL.system_name;
+
+function fmtBytes(n) {{
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1048576).toFixed(2) + ' MB';
+}}
+
+const st = MODEL.stats;
+document.getElementById('statsBar').innerHTML =
+  `<span>Threads: <b>${{st.thread_count}}</b></span>` +
+  `<span>Plugins: <b>${{st.plugin_count}}</b></span>` +
+  `<span>Contracts: <b>${{st.contract_count}}</b></span>` +
+  `<span>Wires: <b>${{st.wire_count}}</b> (${{st.bridge_count}} SPSC bridges)</span>` +
+  `<span>Static Arena: <b>${{fmtBytes(st.total_static_arena_bytes)}}</b></span>`;
+
+let selectedPlugin = null;
+let filterContract = null;
+let searchQuery = '';
+
+function render() {{
+  const lanesEl = document.getElementById('lanes');
+  lanesEl.innerHTML = '';
+  const q = searchQuery.trim().toLowerCase();
+
+  for (const t of MODEL.threads) {{
+    const lane = document.createElement('div');
+    lane.className = 'lane';
+    const heapBadge = t.allow_heap ? '<span class="badge b-heap">HEAP</span>' : '<span class="badge b-static">ZERO-HEAP</span>';
+    const detBadge = t.deterministic ? '<span class="badge b-static">DET</span>' : '<span class="badge b-heap">NON-DET</span>';
+    lane.innerHTML = `<div class="lane-hdr">
+      <div><div class="lane-title">${{t.id}}</div><div class="lane-meta">${{t.hz}} Hz &middot; prio ${{t.priority}}</div></div>
+      <div>${{heapBadge}} ${{detBadge}}</div>
+    </div>`;
+
+    const tPlugins = MODEL.plugins.filter(p => p.thread === t.id);
+    for (const p of tPlugins) {{
+      const m = p.meta;
+      const card = document.createElement('div');
+      card.className = 'card' + (selectedPlugin === p.id ? ' selected' : '');
+
+      const matchesContract = !filterContract || (m && m.ports.some(pt => pt.contract === filterContract));
+      const hay = (p.id + ' ' + p.plugin + ' ' + p.thread + ' ' + (m ? m.ports.map(x => x.contract + ' ' + x.name).join(' ') : '')).toLowerCase();
+      const matchesQuery = !q || hay.includes(q);
+      if (!matchesContract || !matchesQuery) card.classList.add('dim');
+
+      let badges = '';
+      if (m) {{
+        badges += `<span class="badge ${{m.memory_tier === 'STATIC_ONLY' ? 'b-static' : 'b-heap'}}">${{m.memory_tier}}</span>`;
+        badges += `<span class="badge">${{fmtBytes(m.state_arena_bytes)}}</span>`;
+        if (m.has_tick) badges += `<span class="badge b-tick">TICK</span>`;
+        for (const cap of m.capabilities) badges += `<span class="badge b-cap">${{cap}}</span>`;
+      }}
+
+      let portsHtml = '';
+      if (m && m.ports.length) {{
+        portsHtml = '<div class="ports">' + m.ports.map(pt => {{
+          const cls = (pt.dir === 'PROVIDES' || pt.dir === 'OUT') ? 'p-prov' : 'p-use';
+          return `<div class="port-row"><span class="${{cls}}">${{pt.dir}} ${{pt.name}}${{pt.optional ? '?' : ''}}</span><span class="p-contract" data-c="${{pt.contract}}">${{pt.contract}}</span></div>`;
+        }}).join('') + '</div>';
+      }}
+
+      card.innerHTML = `<div class="card-hdr"><span class="card-id">${{p.id}}</span><span class="card-so">${{p.plugin}}</span></div>` +
+                       `<div class="badges">${{badges}}</div>${{portsHtml}}`;
+      card.onclick = (e) => {{
+        if (e.target.classList.contains('p-contract')) {{
+          e.stopPropagation();
+          const c = e.target.getAttribute('data-c');
+          filterContract = (filterContract === c) ? null : c;
+          render();
+          renderOverview();
+          return;
+        }}
+        selectedPlugin = p.id;
+        render();
+        renderPluginInspector(p);
+      }};
+      lane.appendChild(card);
+    }}
+    lanesEl.appendChild(lane);
+  }}
+}}
+
+function renderOverview() {{
+  const chips = document.getElementById('contractChips');
+  if (!chips) return;
+  chips.innerHTML = MODEL.contracts.map(c =>
+    `<span class="chip ${{filterContract === c.contract ? 'active' : ''}}" data-c="${{c.contract}}">${{c.contract}}</span>`
+  ).join('');
+  chips.querySelectorAll('.chip').forEach(el => {{
+    el.onclick = () => {{
+      const c = el.getAttribute('data-c');
+      filterContract = (filterContract === c) ? null : c;
+      render();
+      renderOverview();
+    }};
+  }});
+
+  const bl = document.getElementById('bridgeList');
+  const bridges = MODEL.wires.filter(w => w.bridge);
+  bl.innerHTML = bridges.length ? bridges.map(w =>
+    `<div class="wire-item bridge"><b>${{w.src}}</b> &rarr; <b>${{w.dst}}</b><br>` +
+    `<span style="color:var(--muted)">bridge=${{w.bridge}} q=${{w.queue_depth}} (${{w.overflow}})</span></div>`
+  ).join('') : '<div style="color:var(--muted)">None</div>';
+}}
+
+function renderPluginInspector(p) {{
+  const m = p.meta;
+  const relWires = MODEL.wires.filter(w => w.src_node === p.id || w.dst_node === p.id);
+  const cfgRows = Object.entries(p.config || {{}}).map(([k, v]) => `<div class="k">${{k}}</div><div>${{JSON.stringify(v)}}</div>`).join('');
+  const portRows = m ? m.ports.map(pt =>
+    `<div class="wire-item"><b>${{pt.dir}}</b> ${{pt.name}}${{pt.optional ? ' (optional)' : ''}}<br>` +
+    `<span style="color:var(--cyan)">${{pt.contract}}</span> <span style="color:var(--muted)">[${{pt.sha256_short}}]</span></div>`
+  ).join('') : '';
+  const wireRows = relWires.map(w =>
+    `<div class="wire-item ${{w.bridge ? 'bridge' : ''}}"><b>${{w.src}}</b> &rarr; <b>${{w.dst}}</b>` +
+    (w.bridge ? `<br><span style="color:var(--pink)">SPSC ${{w.bridge}} (q=${{w.queue_depth}}, ${{w.overflow}})</span>` : '') +
+    `</div>`
+  ).join('');
+
+  document.getElementById('inspector').innerHTML =
+    `<h2>${{p.id}} <span style="color:var(--muted);font-weight:400">(${{p.plugin}})</span></h2>` +
+    `<div class="kv">` +
+    `<div class="k">Thread</div><div>${{p.thread}}</div>` +
+    `<div class="k">Memory Tier</div><div>${{m ? m.memory_tier : '?'}}</div>` +
+    `<div class="k">Determinism</div><div>${{m ? m.determinism_tier : '?'}}</div>` +
+    `<div class="k">State Arena</div><div>${{m ? fmtBytes(m.state_arena_bytes) : '?'}}</div>` +
+    `<div class="k">Capabilities</div><div>${{m && m.capabilities.length ? m.capabilities.join(', ') : 'none'}}</div>` +
+    `<div class="k">Hooks</div><div>${{m ? [m.has_tick?'tick':'', m.has_save_state?'save/load':'', m.has_thread_hooks?'thread_start/stop':''].filter(Boolean).join(', ') || 'service-only' : '?'}}</div>` +
+    `</div>` +
+    `<h3>Config</h3><div class="kv">${{cfgRows || '<div class="k">(default)</div><div></div>'}}</div>` +
+    `<h3>Ports &amp; Contracts</h3>${{portRows || '<div style="color:var(--muted)">None</div>'}}` +
+    `<h3>Connected Wires (${{relWires.length}})</h3>${{wireRows || '<div style="color:var(--muted)">None</div>'}}`;
+}}
+
+document.getElementById('searchBox').addEventListener('input', (e) => {{
+  searchQuery = e.target.value;
+  render();
+}});
+
+render();
+renderOverview();
+</script>
+</body>
+</html>
+"""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Inspect a ccc Layer 4 system.lua topology, plugins, contracts, and threads.")
+    ap.add_argument("system_lua", type=Path, help="Path to system.lua topology file")
+    ap.add_argument("--plugin-dir", action="append", default=[], help="Additional plugin search directory (repeatable)")
+    ap.add_argument("--html", type=Path, default=None, help="Write interactive HTML/SVG topology viewer to file")
+    ap.add_argument("--json", action="store_true", help="Emit structured JSON instead of terminal view")
+    ap.add_argument("--no-color", action="store_true", help="Disable ANSI colors in terminal output")
+    args = ap.parse_args()
+
+    if not args.system_lua.is_file():
+        print(f"Error: {args.system_lua} not found", file=sys.stderr)
+        return 1
+
+    ccc_prefix = Path(os.environ.get("CCC_PREFIX", str(Path.home() / ".local" / "ccc")))
+    search_dirs: List[Path] = [Path(d) for d in args.plugin_dir]
+    # Also check sibling local_plugins/ next to systems/
+    local_plugins = args.system_lua.resolve().parent.parent / "local_plugins"
+    if local_plugins.is_dir():
+        search_dirs.append(local_plugins)
+    search_dirs.append(ccc_prefix / "lib" / "ccc" / "plugins")
+
+    model = build_model(args.system_lua, search_dirs)
+
+    if args.html:
+        args.html.write_text(render_html(model), encoding="utf-8")
+        print(f"Wrote interactive topology viewer to {args.html}")
+        return 0
+
+    if args.json:
+        print(json.dumps(model, indent=2))
+        return 0
+
+    use_color = (not args.no_color) and sys.stdout.isatty()
+    print(render_terminal(model, use_color=use_color))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

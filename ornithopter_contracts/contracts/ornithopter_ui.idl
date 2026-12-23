@@ -1,0 +1,21 @@
+// Layer 2 Contract: Interactive UI -> RT Flight Control Commands for Ornithopter
+contract OrnithopterUi @ v1 {
+    opaque UiSinkHandle;
+
+    // action:
+    //   1 = TOGGLE_PAUSE
+    //   2 = RESET
+    //   3 = INJECT_GUST
+    //   4 = TOGGLE_GLIDE
+    //   5 = ALT_BIAS_UP
+    //   6 = ALT_BIAS_DOWN
+    data OrnithopterUiCmd {
+        stamp: TimestampNs;
+        action: u32;
+        param: f32;
+    }
+
+    interface IOrnithopterUiSink {
+        fn on_ui_cmd(self: UiSinkHandle, cmd: OrnithopterUiCmd) -> bool;
+    }
+}

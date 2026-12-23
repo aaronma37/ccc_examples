@@ -1,0 +1,76 @@
+// Layer 2 Canonical Contract: Generic N-Dimensional Recursive Bayesian State Filter
+// CONOPS-agnostic Gaussian filter interface (EKF, UKF, iterated EKF, linear KF, ...).
+// The filter ALGORITHM is the provider of this contract; the plant and sensor MODELS are
+// injected via SystemModel@v1 (IDynamicsModel / IObservationModel) wires. Swapping
+// ekf_generic.so <-> ukf_generic.so requires no change to models or consumers.
+//
+// Conventions:
+//   - Vectors are dense f32 slices; matrices are dense ROW-MAJOR f32 slices.
+//   - Covariance arguments accept either a DIAGONAL (length n or p) or a FULL matrix
+//     (length n*n or p*p). Any other length returns false.
+//   - An empty `r` slice in update() means "use IObservationModel::noise()".
+//   - Innovation gating uses the Normalized Innovation Squared (NIS) against a
+//     chi-square threshold chosen by the implementation (reported in UpdateResult).
+//
+// algorithm_id (FilterInfo.algorithm_id):
+//   1 = EKF (Joseph-form), 2 = UKF (scaled unscented), 3 = Iterated EKF,
+//   4 = Linear KF, 5 = Error-state / manifold filter, >= 100 = vendor-specific.
+contract StateFilter @ v1 {
+    opaque FilterHandle;
+    opaque FilterSinkHandle;
+
+    data FilterInfo {
+        algorithm_id: u32;
+        state_dim: u32;
+        control_dim: u32;
+        max_state_dim: u32;
+        max_meas_dim: u32;
+    }
+
+    data UpdateResult {
+        sensor_id: u32;
+        meas_dim: u32;
+        accepted: u32;        // 0 => rejected by innovation gate (state unchanged)
+        nis: f32;             // y^T S^-1 y
+        gate_threshold: f32;  // chi-square threshold used (<= 0 => gating disabled)
+    }
+
+    data FilterStatus {
+        stamp: TimestampNs;
+        algorithm_id: u32;
+        state_dim: u32;
+        predict_count: u32;
+        update_count: u32;
+        reject_count: u32;
+        last_nis: f32;
+        cov_trace: f32;
+        healthy: u32;         // 0 => covariance lost positive-definiteness / NaN detected
+    }
+
+    interface IStateFilter {
+        fn get_info(self: FilterHandle, out_info: mut FilterInfo) -> bool;
+        // Initialize the state mean and covariance (p0: diagonal length n, or full n*n).
+        fn reset(self: FilterHandle, stamp: TimestampNs, x0: []const f32, p0: []const f32) -> bool;
+        // Time update through IDynamicsModel::propagate over dt_s with control u.
+        fn predict(self: FilterHandle, stamp: TimestampNs, u: []const f32, dt_s: f32) -> bool;
+        // Measurement update through IObservationModel for `sensor_id`.
+        fn update(
+            self: FilterHandle,
+            stamp: TimestampNs,
+            sensor_id: u32,
+            z: []const f32,
+            r: []const f32,
+            out_result: mut UpdateResult
+        ) -> bool;
+        // Copy the mean into out_x; returns the number of states written (0 on error).
+        fn get_state(self: FilterHandle, out_x: []f32) -> u32;
+        // Copy the full row-major covariance into out_p; returns elements written (n*n).
+        fn get_covariance(self: FilterHandle, out_p: []f32) -> u32;
+        fn get_status(self: FilterHandle, out_status: mut FilterStatus) -> bool;
+    }
+
+    // Push-style sink for cross-thread filter health telemetry (async-bridgeable).
+    interface IFilterStatusSink {
+        fn on_filter_status(self: FilterSinkHandle, status: FilterStatus) -> bool;
+    }
+}

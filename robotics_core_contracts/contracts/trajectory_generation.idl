@@ -1,0 +1,76 @@
+// Layer 2 Canonical Contract: Multi-Waypoint N-D Trajectory Generation
+// CONOPS-agnostic time parameterization of a geometric waypoint path into a smooth,
+// kinodynamically limited trajectory q(t), qd(t), qdd(t). Providers include cubic
+// splines (C2), minimum-jerk quintics, minimum-snap polynomials, and TOPP-style
+// generators. Typical pipeline: PathPlanning@v1 -> TrajectoryGeneration@v1 ->
+// FeedbackControl@v1 / AxisControl@v1.
+//
+// Conventions:
+//   - waypoints: packed row-major (waypoint_count x dim) f32.
+//   - segment_times: optional (waypoint_count - 1) durations in seconds; an empty
+//     slice means "provider allocates times from limits / nominal_speed".
+//   - Limits are applied per-axis (symmetric). Providers MUST time-scale the result
+//     so that |qd| <= max_vel and |qdd| <= max_accel on every axis (when > 0), and
+//     report the achieved peaks in TrajInfo.
+//   - Sampling outside [0, total_duration] clamps to the endpoints with zero
+//     velocity/acceleration and finished = 1.
+//
+// algorithm_id: 1 = Piecewise linear, 2 = Cubic spline (C2), 3 = Quintic min-jerk,
+//               4 = Min-snap, 5 = Trapezoidal blend, >= 100 = vendor-specific.
+contract TrajectoryGeneration @ v1 {
+    opaque TrajGenHandle;
+
+    data TrajLimits {
+        max_vel: f32;
+        max_accel: f32;
+        max_jerk: f32;         // <= 0 => unconstrained
+    }
+
+    data TrajRequest {
+        traj_id: u32;          // Provider-defined slot index (0 .. max_trajectories-1)
+        dim: u32;
+        waypoint_count: u32;
+        nominal_speed: f32;    // Used for time allocation when segment_times is empty
+        limits: TrajLimits;
+        start_vel_zero: u32;   // 1 => qd(0) = 0
+        end_vel_zero: u32;     // 1 => qd(T) = 0
+    }
+
+    data TrajInfo {
+        traj_id: u32;
+        algorithm_id: u32;
+        valid: u32;
+        dim: u32;
+        segment_count: u32;
+        total_duration_s: f32;
+        peak_vel: f32;         // Max |qd| over all axes (sampled)
+        peak_accel: f32;       // Max |qdd| over all axes (sampled)
+    }
+
+    data TrajSampleMeta {
+        t_s: f32;
+        segment_idx: u32;
+        finished: u32;
+    }
+
+    interface ITrajectoryGenerator {
+        fn plan(
+            self: TrajGenHandle,
+            req: TrajRequest,
+            waypoints: []const f32,
+            segment_times: []const f32,
+            out_info: mut TrajInfo
+        ) -> bool;
+        fn get_info(self: TrajGenHandle, traj_id: u32, out_info: mut TrajInfo) -> bool;
+        // Each output slice must have length >= dim; any may be empty to skip it.
+        fn sample(
+            self: TrajGenHandle,
+            traj_id: u32,
+            t_s: f32,
+            out_pos: []f32,
+            out_vel: []f32,
+            out_acc: []f32,
+            out_meta: mut TrajSampleMeta
+        ) -> bool;
+    }
+}

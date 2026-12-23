@@ -1,0 +1,41 @@
+// Layer 2 Canonical Contract: Structured Health, Faults & Telemetry Diagnostics Bus
+// CONOPS-agnostic zero-heap diagnostics event stream with cross-thread SPSC bridge support.
+contract Diagnostics @ v1 {
+    opaque DiagHandle;
+
+    // Severity levels (DiagEvent.level):
+    //   0 = OK
+    //   1 = INFO
+    //   2 = WARN
+    //   3 = ERROR
+    //   4 = FATAL
+    data DiagEvent {
+        stamp: TimestampNs;
+        source_id: u32;
+        level: u32;
+        code: u32;
+        metric_id: u32;
+        value_f32: f32;
+        aux_u32: u32;
+    }
+
+    data DiagSummary {
+        stamp: TimestampNs;
+        total_events: u32;
+        warn_count: u32;
+        error_count: u32;
+        fatal_count: u32;
+        worst_level: u32;
+        active_sources: u32;
+    }
+
+    // Push-style sink interface for auto-generated cross-thread SPSC async bridges.
+    interface IDiagnosticsSink {
+        fn on_event(self: DiagHandle, ev: DiagEvent) -> bool;
+    }
+
+    interface IDiagnosticsQuery {
+        fn get_summary(self: DiagHandle, out_summary: mut DiagSummary) -> bool;
+        fn get_source_worst_level(self: DiagHandle, source_id: u32, out_level: mut u32) -> bool;
+    }
+}

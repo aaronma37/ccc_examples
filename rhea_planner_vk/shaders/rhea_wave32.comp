@@ -1,0 +1,534 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+// 4 Wave32 subgroups = 128 threads = 4 agents per workgroup (1 Wave32 = 32 individuals per agent)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuArmState {
+    vec4 q0_3;
+    vec4 q4_6_yaw;
+    vec4 qd0_3;
+    vec4 qd4_6_flags;
+    vec4 base_pos_r;
+    vec4 target_pos;
+    vec4 ee_pos_dist;
+    vec4 metrics;
+};
+
+struct GpuObstacle {
+    vec4 p0_r;
+    vec4 p1_kind;
+};
+
+struct GpuArmCmd {
+    vec4 qd_des0_3;
+    vec4 qd_des4_6_fit;
+    vec4 clearance_flags;
+};
+
+struct NeighborList {
+    uint count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint ids[8];
+};
+
+// 4-knot x 7-DOF spline chromosome (28 floats = 7 vec4s = 112 bytes)
+struct EliteChromosome {
+    vec4 w[7];
+};
+
+// Predicted capsule tube for neighbor coordination (4 time slices: elbow, wrist, ee)
+// 12 vec4s = 192 bytes per arm
+struct ArmTube {
+    vec4 pts[12]; // slice s in 0..3: [s*3+0]=elbow, [s*3+1]=wrist, [s*3+2]=ee (w = radius)
+};
+
+// Visualization ribbon for top-K end-effector trajectories (up to 32 ribbons)
+struct GpuRibbon {
+    vec4 ee_pts[16];
+    vec4 meta; // x=agent_id, y=fitness, z=is_elite, w=valid
+};
+
+layout(std430, binding = 0) readonly buffer ArmsBuf {
+    GpuArmState arms[];
+};
+
+layout(std430, binding = 1) readonly buffer ObstaclesBuf {
+    GpuObstacle obstacles[];
+};
+
+layout(std430, binding = 2) writeonly buffer CmdsBuf {
+    GpuArmCmd cmds[];
+};
+
+layout(std430, binding = 3) readonly buffer NeighborsBuf {
+    NeighborList neighbors[];
+};
+
+layout(std430, binding = 4) buffer EliteBuf {
+    EliteChromosome elites[];
+};
+
+layout(std430, binding = 5) readonly buffer TubesPrevBuf {
+    ArmTube tubes_prev[];
+};
+
+layout(std430, binding = 6) writeonly buffer TubesNextBuf {
+    ArmTube tubes_next[];
+};
+
+layout(std430, binding = 7) writeonly buffer RibbonsBuf {
+    GpuRibbon ribbons[];
+};
+
+layout(push_constant) uniform RheaPC {
+    uint agent_count;
+    uint obstacle_count;
+    uint generations;
+    uint tick_seed_lo;
+    uint tick_seed_hi;
+    uint has_prev_tubes;
+    float dt_roll;
+    float mutation_scale;
+} pc;
+
+// Cache workspace obstacles in LDS once per workgroup (zero barriers during evolution!)
+shared GpuObstacle s_obs[16];
+
+const float L0 = 0.24;
+const float L1 = 0.36;
+const float L2 = 0.34;
+const float L3 = 0.22;
+const float L4 = 0.10;
+const float R1 = 0.048;
+const float R2 = 0.042;
+const float R3 = 0.036;
+const float R4 = 0.032;
+const float Q_LIM[7] = float[7](2.9, 1.85, 2.9, 2.15, 2.9, 2.05, 3.0);
+const float MAX_QD = 2.4;
+
+// Counter-based Philox-4x32-7 PRNG (stateless, reproducible from ctx.rand_u64())
+uvec4 philox4x32(uvec4 ctr, uvec2 key) {
+    const uint M0 = 0xD2511F53u;
+    const uint M1 = 0xCD9E8D57u;
+    const uint W0 = 0x9E3779B9u;
+    const uint W1 = 0xBB67AE85u;
+    for (int r = 0; r < 7; ++r) {
+        uint hi0, lo0, hi1, lo1;
+        umulExtended(M0, ctr.x, hi0, lo0);
+        umulExtended(M1, ctr.z, hi1, lo1);
+        ctr = uvec4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+        key.x += W0;
+        key.y += W1;
+    }
+    return ctr;
+}
+
+// Fast approximate Gaussian in [-3, 3] from a uint32 via Irwin-Hall (sum of 4 uniforms)
+float rand_gauss(uint r) {
+    float u0 = float((r      ) & 0xFFu) * (1.0 / 255.0);
+    float u1 = float((r >>  8) & 0xFFu) * (1.0 / 255.0);
+    float u2 = float((r >> 16) & 0xFFu) * (1.0 / 255.0);
+    float u3 = float((r >> 24) & 0xFFu) * (1.0 / 255.0);
+    return (u0 + u1 + u2 + u3 - 2.0) * 1.7320508;
+}
+
+float rand_unif(uint r) {
+    return float(r & 0xFFFFu) * (1.0 / 65535.0);
+}
+
+mat3 rot_z(float a) {
+    float c = cos(a), s = sin(a);
+    return mat3(c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0);
+}
+
+mat3 rot_y(float a) {
+    float c = cos(a), s = sin(a);
+    return mat3(c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c);
+}
+
+void compute_fk(vec3 base_pos, float base_yaw, float q[7], out vec3 pts[5]) {
+    vec3 p = base_pos + vec3(0.0, 0.0, L0);
+    pts[0] = p;
+    mat3 R = rot_z(base_yaw + q[0]) * rot_y(q[1]);
+    p += R * vec3(0.0, 0.0, L1);
+    pts[1] = p;
+    R = R * rot_z(q[2]) * rot_y(q[3]);
+    p += R * vec3(0.0, 0.0, L2);
+    pts[2] = p;
+    R = R * rot_z(q[4]) * rot_y(q[5]);
+    p += R * vec3(0.0, 0.0, L3);
+    pts[3] = p;
+    R = R * rot_z(q[6]);
+    p += R * vec3(0.0, 0.0, L4);
+    pts[4] = p;
+}
+
+// Branchless-friendly segment-segment squared distance
+float seg_seg_dist2(vec3 p1, vec3 q1, vec3 p2, vec3 q2) {
+    vec3 d1 = q1 - p1;
+    vec3 d2 = q2 - p2;
+    vec3 r = p1 - p2;
+    float a = dot(d1, d1) + 1e-8;
+    float e = dot(d2, d2) + 1e-8;
+    float f = dot(d2, r);
+    float c = dot(d1, r);
+    float b = dot(d1, d2);
+    float denom = max(a * e - b * b, 1e-8);
+    float s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+    float t = (b * s + f) / e;
+    float t_clamped = clamp(t, 0.0, 1.0);
+    if (t != t_clamped) {
+        t = t_clamped;
+        s = clamp((t * b - c) / a, 0.0, 1.0);
+    }
+    vec3 diff = (p1 + d1 * s) - (p2 + d2 * t);
+    return dot(diff, diff);
+}
+
+// Evaluate 4-knot spline chromosome over H = 16 steps in registers
+float evaluate_candidate(
+    uint agent_id,
+    vec3 base_pos,
+    float base_yaw,
+    vec3 target_pos,
+    float q0[7],
+    float qd0[7],
+    float genes[28],
+    NeighborList nl,
+    out float out_min_clr
+) {
+    float q[7];
+    float prev_qd[7];
+    for (int j = 0; j < 7; ++j) {
+        q[j] = q0[j];
+        prev_qd[j] = qd0[j];
+    }
+
+    float cost = 0.0;
+    float min_clr = 10.0;
+    uint obs_n = min(pc.obstacle_count, 16u);
+    uint nb_n = min(nl.count, 4u); // top 4 closest neighbors for tight VGPR budget
+    float radii[4] = float[4](R1, R2, R3, R4);
+
+    for (int t = 0; t < 16; ++t) {
+        // Piecewise-linear interpolation across 4 spline knots (k = 0..3 over t = 0..15)
+        float u = float(t) * (3.0 / 15.0);
+        int k0 = min(int(floor(u)), 2);
+        int k1 = k0 + 1;
+        float alpha = u - float(k0);
+
+        float smooth_cost = 0.0;
+        float lim_cost = 0.0;
+        for (int j = 0; j < 7; ++j) {
+            float qd_t = clamp(mix(genes[k0 * 7 + j], genes[k1 * 7 + j], alpha), -MAX_QD, MAX_QD);
+            float dv = qd_t - prev_qd[j];
+            smooth_cost += dv * dv;
+            prev_qd[j] = qd_t;
+
+            q[j] = clamp(q[j] + qd_t * pc.dt_roll, -Q_LIM[j], Q_LIM[j]);
+            // Soft joint-limit & elbow-singularity margin
+            float margin = Q_LIM[j] - abs(q[j]);
+            if (margin < 0.20) {
+                float pen = 0.20 - margin;
+                lim_cost += pen * pen;
+            }
+        }
+        // Mild singularity avoidance on elbow pitch q[3]
+        if (abs(q[3]) < 0.15) {
+            float sp = 0.15 - abs(q[3]);
+            lim_cost += sp * sp * 2.0;
+        }
+
+        vec3 pts[5];
+        compute_fk(base_pos, base_yaw, q, pts);
+        vec3 ee = pts[4];
+        vec3 diff_ee = ee - target_pos;
+        float d2_goal = dot(diff_ee, diff_ee);
+
+        // Running + heavily weighted terminal goal attraction
+        float w_t = (t == 15) ? 18.0 : (0.65 + 0.12 * float(t));
+        cost += w_t * d2_goal + 0.015 * smooth_cost + 0.8 * lim_cost;
+
+        // Collision checks (evaluated every 2nd step + final step for 2x speedup while preserving safety)
+        if ((t & 1) == 1 || t == 0) {
+            // 1. Table plane + workspace obstacles (LDS-cached)
+            for (int l = 0; l < 4; ++l) {
+                float z_clr = min(pts[l].z, pts[l + 1].z) - radii[l] - 0.03;
+                min_clr = min(min_clr, z_clr);
+                if (z_clr < 0.05) {
+                    float pen = 0.05 - z_clr;
+                    cost += 220.0 * pen * pen + ((z_clr < 0.0) ? 35.0 : 0.0);
+                }
+
+                for (uint o = 0u; o < obs_n; ++o) {
+                    GpuObstacle obs = s_obs[o];
+                    float d = sqrt(seg_seg_dist2(pts[l], pts[l + 1], obs.p0_r.xyz, obs.p1_kind.xyz))
+                              - radii[l] - obs.p0_r.w;
+                    min_clr = min(min_clr, d);
+                    if (d < 0.07) {
+                        float pen = 0.07 - d;
+                        cost += 260.0 * pen * pen + ((d < 0.0) ? 45.0 : 0.0);
+                    }
+                }
+            }
+
+            // 2. Self-collision (non-adjacent links: upper-arm vs wrist/EE)
+            float self_d = sqrt(seg_seg_dist2(pts[0], pts[1], pts[3], pts[4])) - R1 - R4;
+            min_clr = min(min_clr, self_d);
+            if (self_d < 0.03) {
+                float pen = 0.03 - self_d;
+                cost += 180.0 * pen * pen;
+            }
+
+            // 3. Coupled neighbor predicted capsule tubes (4 time slices)
+            if (pc.has_prev_tubes != 0u && nb_n > 0u) {
+                uint slice = uint(t >> 2); // 0..3
+                for (uint k = 0u; k < nb_n; ++k) {
+                    uint nid = nl.ids[k];
+                    ArmTube nt = tubes_prev[nid];
+                    vec3 n_elbow = nt.pts[slice * 3u + 0u].xyz;
+                    vec3 n_wrist = nt.pts[slice * 3u + 1u].xyz;
+                    vec3 n_ee    = nt.pts[slice * 3u + 2u].xyz;
+                    // Priority-staggered reciprocity prevents symmetric oscillation
+                    float prio_w = (agent_id > nid) ? 1.35 : 0.75;
+
+                    // Test forearm + wrist/EE against neighbor forearm + wrist/EE
+                    float d_ff = sqrt(seg_seg_dist2(pts[1], pts[2], n_elbow, n_wrist)) - (R2 + R2);
+                    float d_fe = sqrt(seg_seg_dist2(pts[1], pts[2], n_wrist, n_ee))    - (R2 + R3);
+                    float d_ef = sqrt(seg_seg_dist2(pts[2], pts[4], n_elbow, n_wrist)) - (R3 + R2);
+                    float d_ee = sqrt(seg_seg_dist2(pts[2], pts[4], n_wrist, n_ee))    - (R3 + R3);
+                    float d_nb = min(min(d_ff, d_fe), min(d_ef, d_ee));
+                    min_clr = min(min_clr, d_nb);
+                    if (d_nb < 0.09) {
+                        float pen = 0.09 - d_nb;
+                        cost += prio_w * (240.0 * pen * pen + ((d_nb < 0.0) ? 40.0 : 0.0));
+                    }
+                }
+            }
+        }
+    }
+
+    out_min_clr = min_clr;
+    return cost;
+}
+
+void main() {
+    // Load workspace obstacles into LDS once per workgroup
+    if (gl_LocalInvocationID.x < 16u) {
+        s_obs[gl_LocalInvocationID.x] = obstacles[gl_LocalInvocationID.x];
+    }
+    barrier();
+
+    // 1 Wave32 (32 lanes) = 1 Agent's 32-individual RHEA population
+    uint lane = gl_SubgroupInvocationID;
+    uint agent_id = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (agent_id >= pc.agent_count) return;
+
+    GpuArmState st = arms[agent_id];
+    NeighborList nl = neighbors[agent_id];
+    EliteChromosome prev_elite = elites[agent_id];
+
+    float q0[7] = float[7](
+        st.q0_3.x, st.q0_3.y, st.q0_3.z, st.q0_3.w,
+        st.q4_6_yaw.x, st.q4_6_yaw.y, st.q4_6_yaw.z
+    );
+    float qd0[7] = float[7](
+        st.qd0_3.x, st.qd0_3.y, st.qd0_3.z, st.qd0_3.w,
+        st.qd4_6_flags.x, st.qd4_6_flags.y, st.qd4_6_flags.z
+    );
+    vec3 base_pos = st.base_pos_r.xyz;
+    float base_yaw = st.q4_6_yaw.w;
+    vec3 target_pos = st.target_pos.xyz;
+
+    // Unpack warm-started elite chromosome into registers (shifted left by ~1/4 knot)
+    float base_genes[28];
+    for (int w = 0; w < 7; ++w) {
+        base_genes[w * 4 + 0] = prev_elite.w[w].x;
+        base_genes[w * 4 + 1] = prev_elite.w[w].y;
+        base_genes[w * 4 + 2] = prev_elite.w[w].z;
+        base_genes[w * 4 + 3] = prev_elite.w[w].w;
+    }
+
+    float genes[28];
+    // Shift spline warm-start slightly forward in time
+    for (int k = 0; k < 3; ++k) {
+        for (int j = 0; j < 7; ++j) {
+            genes[k * 7 + j] = mix(base_genes[k * 7 + j], base_genes[(k + 1) * 7 + j], 0.25);
+        }
+    }
+    for (int j = 0; j < 7; ++j) {
+        genes[21 + j] = base_genes[21 + j] * 0.85;
+    }
+
+    // Multi-scale initial population exploration via Philox-4x32:
+    //   lane 0     : pure warm-start elite (elitism guarantee)
+    //   lanes 1..15: fine local refinement
+    //   lanes 16..27: medium homotopy exploration
+    //   lanes 28..31: wide homotopy-jumping reconfigurations (vaulting over barriers!)
+    uvec2 rng_key = uvec2(pc.tick_seed_lo ^ (agent_id * 0x9E3779B9u), pc.tick_seed_hi ^ lane);
+    if (lane > 0u) {
+        float sigma = (lane < 16u) ? (0.35 * pc.mutation_scale)
+                    : (lane < 28u) ? (0.95 * pc.mutation_scale)
+                                   : (1.85 * pc.mutation_scale);
+        bool fresh_jump = (lane >= 28u);
+        for (int b = 0; b < 7; ++b) {
+            uvec4 rnd = philox4x32(uvec4(agent_id, lane, 0u, uint(b)), rng_key);
+            float n0 = rand_gauss(rnd.x) * sigma;
+            float n1 = rand_gauss(rnd.y) * sigma;
+            float n2 = rand_gauss(rnd.z) * sigma;
+            float n3 = rand_gauss(rnd.w) * sigma;
+            if (fresh_jump) {
+                genes[b * 4 + 0] = clamp(n0, -MAX_QD, MAX_QD);
+                genes[b * 4 + 1] = clamp(n1, -MAX_QD, MAX_QD);
+                genes[b * 4 + 2] = clamp(n2, -MAX_QD, MAX_QD);
+                genes[b * 4 + 3] = clamp(n3, -MAX_QD, MAX_QD);
+            } else {
+                genes[b * 4 + 0] = clamp(genes[b * 4 + 0] + n0, -MAX_QD, MAX_QD);
+                genes[b * 4 + 1] = clamp(genes[b * 4 + 1] + n1, -MAX_QD, MAX_QD);
+                genes[b * 4 + 2] = clamp(genes[b * 4 + 2] + n2, -MAX_QD, MAX_QD);
+                genes[b * 4 + 3] = clamp(genes[b * 4 + 3] + n3, -MAX_QD, MAX_QD);
+            }
+        }
+    }
+
+    // ---- Register-Resident Multi-Generation Wave32 Genetic Evolution ----
+    float min_clr = 10.0;
+    float J = evaluate_candidate(agent_id, base_pos, base_yaw, target_pos, q0, qd0, genes, nl, min_clr);
+
+    uint gens = max(pc.generations, 1u);
+    for (uint g = 0u; g < gens; ++g) {
+        // 1. Zero-barrier Wave32 Elitism
+        float best_J = subgroupMin(J);
+        uvec4 ballot = subgroupBallot(J == best_J);
+        uint elite_lane = findLSB(ballot.x);
+
+        if (g + 1u == gens) {
+            // Final generation: write out elite command, warm-start, predicted tube, and top-K ribbons!
+            if (lane == elite_lane) {
+                // Save elite chromosome for next tick's warm-start
+                EliteChromosome out_el;
+                for (int w = 0; w < 7; ++w) {
+                    out_el.w[w] = vec4(genes[w * 4 + 0], genes[w * 4 + 1], genes[w * 4 + 2], genes[w * 4 + 3]);
+                }
+                elites[agent_id] = out_el;
+
+                // Emit first action qd_0*
+                GpuArmCmd cmd;
+                cmd.qd_des0_3 = vec4(genes[0], genes[1], genes[2], genes[3]);
+                cmd.qd_des4_6_fit = vec4(genes[4], genes[5], genes[6], J);
+                cmd.clearance_flags = vec4(min_clr, 0.0, 0.0, 0.0);
+                cmds[agent_id] = cmd;
+
+                // Roll out elite once to emit predicted neighbor tube + viz ribbon
+                float rq[7];
+                for (int j = 0; j < 7; ++j) rq[j] = q0[j];
+                ArmTube tube;
+                GpuRibbon rib;
+                rib.meta = vec4(float(agent_id), J, 1.0, 1.0);
+
+                for (int t = 0; t < 16; ++t) {
+                    float u = float(t) * (3.0 / 15.0);
+                    int k0 = min(int(floor(u)), 2);
+                    int k1 = k0 + 1;
+                    float alpha = u - float(k0);
+                    for (int j = 0; j < 7; ++j) {
+                        float qd_t = clamp(mix(genes[k0 * 7 + j], genes[k1 * 7 + j], alpha), -MAX_QD, MAX_QD);
+                        rq[j] = clamp(rq[j] + qd_t * pc.dt_roll, -Q_LIM[j], Q_LIM[j]);
+                    }
+                    vec3 pts[5];
+                    compute_fk(base_pos, base_yaw, rq, pts);
+                    rib.ee_pts[t] = vec4(pts[4], 1.0);
+                    if ((t & 3) == 3) {
+                        uint sl = uint(t >> 2);
+                        tube.pts[sl * 3u + 0u] = vec4(pts[1], R2);
+                        tube.pts[sl * 3u + 1u] = vec4(pts[2], R3);
+                        tube.pts[sl * 3u + 2u] = vec4(pts[4], R4);
+                    }
+                }
+                tubes_next[agent_id] = tube;
+                if (agent_id < 16u) {
+                    ribbons[agent_id * 2u] = rib;
+                }
+            }
+
+            // Also emit one runner-up "ghost" trajectory ribbon per arm (first 16 arms)
+            uint ghost_lane = (elite_lane + 7u) & 31u;
+            if (agent_id < 16u && lane == ghost_lane) {
+                float rq[7];
+                for (int j = 0; j < 7; ++j) rq[j] = q0[j];
+                GpuRibbon rib;
+                rib.meta = vec4(float(agent_id), J, 0.0, 1.0);
+                for (int t = 0; t < 16; ++t) {
+                    float u = float(t) * (3.0 / 15.0);
+                    int k0 = min(int(floor(u)), 2);
+                    int k1 = k0 + 1;
+                    float alpha = u - float(k0);
+                    for (int j = 0; j < 7; ++j) {
+                        float qd_t = clamp(mix(genes[k0 * 7 + j], genes[k1 * 7 + j], alpha), -MAX_QD, MAX_QD);
+                        rq[j] = clamp(rq[j] + qd_t * pc.dt_roll, -Q_LIM[j], Q_LIM[j]);
+                    }
+                    vec3 pts[5];
+                    compute_fk(base_pos, base_yaw, rq, pts);
+                    rib.ee_pts[t] = vec4(pts[4], 1.0);
+                }
+                ribbons[agent_id * 2u + 1u] = rib;
+            }
+            break;
+        }
+
+        // 2. Register-Only Butterfly Tournament Selection via subgroupShuffleXor (Zero LDS/Barriers!)
+        uint tourney_lane = lane;
+        float tourney_J = J;
+
+        float opp_J = subgroupShuffleXor(tourney_J, 1u);
+        uint opp_lane = subgroupShuffleXor(tourney_lane, 1u);
+        if (opp_J < tourney_J) { tourney_J = opp_J; tourney_lane = opp_lane; }
+
+        opp_J = subgroupShuffleXor(tourney_J, 2u);
+        opp_lane = subgroupShuffleXor(tourney_lane, 2u);
+        if (opp_J < tourney_J) { tourney_J = opp_J; tourney_lane = opp_lane; }
+
+        opp_J = subgroupShuffleXor(tourney_J, 4u);
+        opp_lane = subgroupShuffleXor(tourney_lane, 4u);
+        if (opp_J < tourney_J) { tourney_J = opp_J; tourney_lane = opp_lane; }
+
+        // 3. Wave32 Subgroup Shuffle BLX-alpha Crossover + Annealed Philox Mutation
+        float anneal = pow(0.68, float(g + 1u)) * pc.mutation_scale;
+        float mut_sigma = (lane < 20u) ? (0.42 * anneal) : (1.15 * anneal);
+
+        float next_genes[28];
+        for (int b = 0; b < 7; ++b) {
+            uvec4 rnd = philox4x32(uvec4(agent_id, lane, g + 1u, uint(b)), rng_key);
+            float mut[4] = float[4](
+                rand_gauss(rnd.x) * mut_sigma,
+                rand_gauss(rnd.y) * mut_sigma,
+                rand_gauss(rnd.z) * mut_sigma,
+                rand_gauss(rnd.w) * mut_sigma
+            );
+            float blend = 0.25 + 0.50 * rand_unif(rnd.x ^ rnd.z);
+            for (int c = 0; c < 4; ++c) {
+                int idx_g = b * 4 + c;
+                float g_elite = subgroupShuffle(genes[idx_g], elite_lane);
+                float g_parent = subgroupShuffle(genes[idx_g], tourney_lane);
+                if (lane == 0u) {
+                    // Lane 0 always retains the exact elite chromosome
+                    next_genes[idx_g] = g_elite;
+                } else {
+                    float child = mix(g_elite, g_parent, blend) + mut[c];
+                    next_genes[idx_g] = clamp(child, -MAX_QD, MAX_QD);
+                }
+            }
+        }
+        for (int k = 0; k < 28; ++k) genes[k] = next_genes[k];
+
+        // 4. Re-evaluate next generation in registers
+        J = evaluate_candidate(agent_id, base_pos, base_yaw, target_pos, q0, qd0, genes, nl, min_clr);
+    }
+}

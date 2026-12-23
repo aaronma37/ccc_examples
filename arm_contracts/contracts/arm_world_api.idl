@@ -1,0 +1,87 @@
+// Layer 2 Contract: Same-Thread GPU Arm World & Planner Coordination
+contract ArmWorldApi @ v1 {
+    opaque ArmWorldHandle;
+    opaque ArmPlannerHandle;
+
+    data ArmJoints {
+        agent_id: u32;
+        q: f32[7];
+        qd: f32[7];
+        base_pos: Vec3f;
+        base_yaw: f32;
+        target_pos: Vec3f;
+        target_quat: Quatf;
+    }
+
+    data ArmObstacle {
+        p0: Vec3f;
+        p1: Vec3f;
+        radius: f32;
+        kind: u32;
+    }
+
+    data ArmWorldMetrics {
+        stamp: TimestampNs;
+        step_idx: u32;
+        sim_time_s: f32;
+        agent_count: u32;
+        obstacle_count: u32;
+        collision_count: u32;
+        arms_at_goal: u32;
+        min_clearance_m: f32;
+        world_gpu_ms: f32;
+    }
+
+    data ArmPlanStats {
+        planner_mode: u32; // 0 = Wave32 RHEA, 1 = IK/APF
+        gpu_dispatch_ms: f32;
+        rollouts_per_sec: f32;
+        mean_fitness: f32;
+        min_clearance_m: f32;
+    }
+
+    data ArmCmdOut {
+        agent_id: u32;
+        qd_des: f32[7];
+        fitness: f32;
+        min_clearance_m: f32;
+        in_fallback: u32;
+    }
+
+    data ArmRibbonOut {
+        agent_id: u32;
+        ee_pts: Vec3f[16];
+        fitness: f32;
+        is_elite: u32;
+    }
+
+    // Buffer resource IDs passed within the same gpu_compute thread for zero-copy VRAM sharing
+    data ArmGpuBuffers {
+        arms_ssbo_id: u64;
+        obstacles_ssbo_id: u64;
+        cmds_ssbo_id: u64;
+        agent_count: u32;
+        obstacle_count: u32;
+    }
+
+    interface IArmWorld {
+        fn get_gpu_buffers(self: ArmWorldHandle, out_bufs: []ArmGpuBuffers) -> bool;
+        fn get_metrics(self: ArmWorldHandle, out_metrics: []ArmWorldMetrics) -> bool;
+        fn get_arm_states(self: ArmWorldHandle, out_arms: []ArmJoints) -> u32;
+        fn get_obstacles(self: ArmWorldHandle, out_obs: []ArmObstacle) -> u32;
+        fn apply_host_cmds(self: ArmWorldHandle, cmds: []const ArmCmdOut) -> bool;
+        fn step_world(self: ArmWorldHandle, dt_s: f32) -> bool;
+    }
+
+    interface IArmPlanner {
+        fn plan_tick(
+            self: ArmPlannerHandle,
+            bufs: ArmGpuBuffers,
+            dt_s: f32,
+            tick_seed: u64,
+            out_stats: []ArmPlanStats
+        ) -> bool;
+        fn readback_cmds(self: ArmPlannerHandle, out_cmds: []ArmCmdOut) -> u32;
+        fn readback_ribbons(self: ArmPlannerHandle, out_ribbons: []ArmRibbonOut) -> u32;
+    }
+}

@@ -1,0 +1,21 @@
+// Layer 2 Contract: Cross-Thread RHEA Top-K End-Effector Trajectory Ribbons
+contract RheaDebug @ v1 {
+    opaque RheaVizHandle;
+
+    data EeRibbon {
+        agent_id: u32;
+        ee_pts: Vec3f[16];
+        fitness: f32;
+        is_elite: u8;
+    }
+
+    data RheaVizBatch {
+        stamp: TimestampNs;
+        count: u32;
+        ribbons: EeRibbon[32];
+    }
+
+    interface IRheaVizSink {
+        fn on_ribbons(self: RheaVizHandle, batch: RheaVizBatch) -> bool;
+    }
+}

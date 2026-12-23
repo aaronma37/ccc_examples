@@ -1,0 +1,61 @@
+// Layer 2 Canonical Contract: Discrete-Time System Dynamics & Observation Models
+// CONOPS-agnostic plant/sensor model abstraction shared by ESTIMATORS (EKF, UKF, ...)
+// and CONTROLLERS (LQR, MPC, iLQR, ...). Separating the model from the algorithm lets
+// any filter or controller be hot-swapped against any plant without recompilation.
+//
+// Conventions (normative for all implementations and consumers):
+//   - All vectors are dense f32 slices. All matrices are dense ROW-MAJOR f32 slices.
+//     A (n x n), B (n x m), Q (n x n), H (p x n), R (p x p), with n = state_dim,
+//     m = control_dim, p = meas_dim.
+//   - Discrete-time: x_{k+1} = f(x_k, u_k, dt_s).  z_k = h(x_k) + v_k.
+//   - Angular components: bit i of `angle_state_mask` / `angle_meas_mask` marks index i
+//     as an angle on S^1. Consumers MUST wrap state corrections and innovations of
+//     those components to [-pi, pi]. (Supports up to 32 components; larger models
+//     must not use angle masks beyond bit 31.)
+//   - Slices shorter than the required size MUST cause the call to return false.
+//   - `linearize` may return false if no analytic Jacobian is available; consumers
+//     then fall back to finite differences of `propagate` / `observe`.
+contract SystemModel @ v1 {
+    opaque DynamicsHandle;
+    opaque ObservationHandle;
+
+    data DynamicsInfo {
+        model_id: u32;              // Implementation-defined model identifier (informational)
+        state_dim: u32;             // n
+        control_dim: u32;           // m (0 for autonomous / constant-velocity models)
+        angle_state_mask: u32;      // bit i => x[i] is an angle
+        has_analytic_jacobian: u32; // 1 => linearize() returns analytic A, B
+        has_control_bounds: u32;    // 1 => get_control_bounds() is meaningful
+    }
+
+    data SensorInfo {
+        sensor_id: u32;
+        meas_dim: u32;              // p
+        state_dim: u32;             // n expected by this sensor
+        angle_meas_mask: u32;       // bit i => z[i] is an angle
+        has_analytic_jacobian: u32;
+    }
+
+    interface IDynamicsModel {
+        fn get_info(self: DynamicsHandle, out_info: mut DynamicsInfo) -> bool;
+        // out_x = f(x, u, dt_s). `u` may be empty when control_dim == 0.
+        fn propagate(self: DynamicsHandle, x: []const f32, u: []const f32, dt_s: f32, out_x: []f32) -> bool;
+        // out_a = df/dx (n x n), out_b = df/du (n x m), both row-major, at (x, u, dt_s).
+        fn linearize(self: DynamicsHandle, x: []const f32, u: []const f32, dt_s: f32, out_a: []f32, out_b: []f32) -> bool;
+        // Discrete-time process noise covariance Q (n x n) over the interval dt_s.
+        fn process_noise(self: DynamicsHandle, x: []const f32, u: []const f32, dt_s: f32, out_q: []f32) -> bool;
+        // Physical actuator limits (length m each). Returns false if unbounded.
+        fn get_control_bounds(self: DynamicsHandle, out_u_min: []f32, out_u_max: []f32) -> bool;
+    }
+
+    interface IObservationModel {
+        fn get_sensor_count(self: ObservationHandle) -> u32;
+        fn get_sensor_info(self: ObservationHandle, sensor_id: u32, out_info: mut SensorInfo) -> bool;
+        // out_z = h(x) for the given sensor (length p).
+        fn observe(self: ObservationHandle, sensor_id: u32, x: []const f32, out_z: []f32) -> bool;
+        // out_h = dh/dx (p x n, row-major).
+        fn linearize(self: ObservationHandle, sensor_id: u32, x: []const f32, out_h: []f32) -> bool;
+        // Nominal measurement noise covariance R (p x p, row-major).
+        fn noise(self: ObservationHandle, sensor_id: u32, x: []const f32, out_r: []f32) -> bool;
+    }
+}

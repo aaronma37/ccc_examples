@@ -1,0 +1,52 @@
+// Layer 2 Contract: Shared Same-Thread Vulkan 1.3 Compute Context (Zero-Copy VRAM)
+contract VkContext @ v1 {
+    opaque VkCtxHandle;
+
+    data VkBufferDesc {
+        size_bytes: u64;
+        usage_flags: u32;   // 1 = STORAGE_DEVICE, 2 = STORAGE_HOST_VISIBLE
+        memory_flags: u32;  // 0 = auto
+    }
+
+    data VkDeviceInfo {
+        subgroup_size: u32;
+        wave32_enforced: u32;
+        max_workgroup_size_x: u32;
+        device_type: u32;   // 1=integrated, 2=discrete, 4=cpu
+    }
+
+    interface IVkContext {
+        fn is_ready(self: VkCtxHandle) -> bool;
+        fn get_device_info(self: VkCtxHandle, out_info: []VkDeviceInfo) -> bool;
+
+        fn create_buffer(self: VkCtxHandle, desc: VkBufferDesc) -> u64;
+        fn destroy_buffer(self: VkCtxHandle, buf_id: u64) -> bool;
+        fn upload_words(self: VkCtxHandle, buf_id: u64, offset_bytes: u64, words: []const u32) -> bool;
+        fn download_words(self: VkCtxHandle, buf_id: u64, offset_bytes: u64, out_words: []u32) -> bool;
+
+        // Create a compute pipeline from SPIR-V uint32 words with `binding_count` SSBO bindings
+        // and `push_const_bytes` push constant range. Enforces Wave32 when supported.
+        fn create_compute_pipeline(
+            self: VkCtxHandle,
+            spirv_words: []const u32,
+            binding_count: u32,
+            push_const_bytes: u32,
+            require_wave32: bool
+        ) -> u64;
+        fn destroy_pipeline(self: VkCtxHandle, pipe_id: u64) -> bool;
+
+        // Record & dispatch a compute pipeline with SSBO binding IDs and 32-bit push constant words.
+        fn dispatch_compute(
+            self: VkCtxHandle,
+            pipe_id: u64,
+            buf_ids: []const u64,
+            push_words: []const u32,
+            groups_x: u32,
+            groups_y: u32,
+            groups_z: u32
+        ) -> bool;
+
+        // Submit recorded compute dispatches, wait for fence, and return elapsed time in ms.
+        fn submit_and_wait_ms(self: VkCtxHandle) -> f32;
+    }
+}

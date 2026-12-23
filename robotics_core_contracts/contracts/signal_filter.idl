@@ -1,0 +1,46 @@
+// Layer 2 Canonical Contract: Multi-Channel Discrete-Time Signal Conditioning
+// CONOPS-agnostic scalar filtering for sensor pre-processing and command shaping:
+// IMU low-pass, rotor/structural notch, velocity differentiation smoothing, deadband,
+// outlier rejection. Providers include biquad (RBJ / Butterworth) banks, moving
+// average / median windows, and complementary filters.
+//
+// Conventions:
+//   - Each channel is independent with its own design and internal state.
+//   - Designs are specified in physical units (Hz) at a fixed sample rate; providers
+//     must reject cutoffs >= Nyquist (sample_rate_hz / 2).
+//   - step_block() filters `input` sample-by-sample into `out_output` (same length).
+//
+// FilterDesign.kind:
+//   0 = PASSTHROUGH, 1 = LOWPASS_1ST (one-pole), 2 = LOWPASS_2ND (biquad, Q),
+//   3 = HIGHPASS_2ND, 4 = BANDPASS_2ND, 5 = NOTCH (center, Q), 6 = MOVING_AVERAGE
+//   (window = order), 7 = MEDIAN (window = order, outlier rejection),
+//   8 = BUTTERWORTH_LOWPASS (cascaded biquads, order 1..8).
+contract SignalFilter @ v1 {
+    opaque SignalFilterHandle;
+
+    data FilterDesign {
+        channel_id: u32;
+        kind: u32;
+        order: u32;            // Butterworth order or window length (kind-specific)
+        sample_rate_hz: f32;
+        cutoff_hz: f32;        // Cutoff / center frequency
+        q_factor: f32;         // Quality factor for biquads (<= 0 => 0.7071)
+        initial_value: f32;    // Steady-state value the filter is primed to on reset
+    }
+
+    data FilterChannelInfo {
+        channel_id: u32;
+        configured: u32;
+        kind: u32;
+        group_delay_samples: f32; // Approximate low-frequency group delay
+        last_output: f32;
+    }
+
+    interface ISignalFilter {
+        fn configure_channel(self: SignalFilterHandle, design: FilterDesign) -> bool;
+        fn reset_channel(self: SignalFilterHandle, channel_id: u32, value: f32) -> bool;
+        fn step(self: SignalFilterHandle, channel_id: u32, input: f32, out_output: mut f32) -> bool;
+        fn step_block(self: SignalFilterHandle, channel_id: u32, input: []const f32, out_output: []f32) -> u32;
+        fn get_channel_info(self: SignalFilterHandle, channel_id: u32, out_info: mut FilterChannelInfo) -> bool;
+    }
+}

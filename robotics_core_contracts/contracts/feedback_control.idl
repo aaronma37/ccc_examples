@@ -1,0 +1,61 @@
+// Layer 2 Canonical Contract: Multi-Input Multi-Output (MIMO) State-Feedback Control
+// CONOPS-agnostic model-based controller interface: u = pi(x, x_ref). Providers (LQR,
+// linear MPC, iLQR / DDP, sliding mode, feedback linearization, ...) obtain the plant
+// through a SystemModel@v1 IDynamicsModel wire, so the same controller works on a
+// double integrator, a unicycle, a cart-pole, or a quadrotor model.
+//
+// Complements AxisControl@v1 (decoupled SISO PIDF loops): use AxisControl for joint /
+// actuator inner loops and FeedbackControl for coupled, model-based outer loops.
+//
+// Conventions:
+//   - x, x_ref: length n (state_dim); u, u_ref: length m (control_dim).
+//   - Cost weights accept DIAGONAL (length n / m) or FULL row-major (n*n / m*m).
+//     Stage cost: (x - x_ref)^T Q (x - x_ref) + (u - u_ref)^T R (u - u_ref);
+//     terminal cost uses Qf (empty qf => Q).
+//   - set_reference() sets a constant reference over the whole horizon.
+//     set_reference_window(k, ...) overrides horizon step k (0 .. horizon_steps-1)
+//     for preview/tracking controllers; single-step controllers use k = 0 only.
+//   - Angles: residuals x - x_ref are wrapped per IDynamicsModel angle_state_mask.
+//   - compute() never allocates; iteration budgets are fixed and deterministic.
+//
+// algorithm_id: 1 = LQR (infinite-horizon DARE), 2 = Finite-horizon LQR,
+//               3 = Linear MPC (box-constrained QP), 4 = iLQR, >= 100 = vendor.
+// ControlStatus.status: 0 = OK, 1 = NOT_CONFIGURED, 2 = SOLVER_MAX_ITER (u still valid),
+//                       3 = MODEL_ERROR, 4 = NUMERICAL_FAILURE (u = u_ref fallback).
+contract FeedbackControl @ v1 {
+    opaque ControllerHandle;
+
+    data ControllerInfo {
+        algorithm_id: u32;
+        state_dim: u32;
+        control_dim: u32;
+        horizon_steps: u32;   // 1 for static-gain controllers
+        dt_s: f32;            // Discretization step used for the model
+    }
+
+    data ControlStatus {
+        stamp: TimestampNs;
+        status: u32;
+        iterations: u32;
+        saturated: u32;       // 1 => at least one input clipped to bounds
+        cost: f32;            // Predicted cost-to-go (algorithm-specific scale)
+        tracking_error: f32;  // ||x - x_ref||_2 (angle-wrapped)
+    }
+
+    interface IFeedbackController {
+        fn get_info(self: ControllerHandle, out_info: mut ControllerInfo) -> bool;
+        fn reset(self: ControllerHandle) -> bool;
+        fn set_cost_weights(self: ControllerHandle, q: []const f32, r: []const f32, qf: []const f32) -> bool;
+        fn set_reference(self: ControllerHandle, x_ref: []const f32, u_ref: []const f32) -> bool;
+        fn set_reference_window(self: ControllerHandle, k: u32, x_ref: []const f32, u_ref: []const f32) -> bool;
+        fn compute(
+            self: ControllerHandle,
+            stamp: TimestampNs,
+            x: []const f32,
+            out_u: []f32,
+            out_status: mut ControlStatus
+        ) -> bool;
+        // Predicted open-loop state at horizon step k from the last compute() (k=0 => x).
+        fn get_predicted_state(self: ControllerHandle, k: u32, out_x: []f32) -> bool;
+    }
+}

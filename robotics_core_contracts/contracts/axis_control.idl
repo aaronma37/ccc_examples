@@ -1,0 +1,46 @@
+// Layer 2 Canonical Contract: Multi-Channel Closed-Loop Axis Controller (PIDF)
+// CONOPS-agnostic low-level feedback control for joints, wheels, altitude, yaw, gimbals, thrust.
+contract AxisControl @ v1 {
+    opaque AxisCtrlHandle;
+
+    data AxisGains {
+        channel_id: u32;
+        kp: f32;
+        ki: f32;
+        kd: f32;
+        kff: f32;
+        i_clamp: f32;          // Symmetric integral clamp (>= 0)
+        out_min: f32;
+        out_max: f32;
+        d_lpf_alpha: f32;      // Derivative LPF smoothing in (0, 1]; 1.0 = no filtering
+        slew_rate_limit: f32;  // Max |d(out)/dt|; <= 0 disables slew-rate limiting
+        angle_wrap: u32;       // 1 = wrap error to [-pi, pi] (revolute/yaw axes)
+    }
+
+    data AxisSetpoint {
+        channel_id: u32;
+        target: f32;
+        ff_term: f32;
+        measurement: f32;
+        meas_rate: f32;
+        use_meas_rate: u32;    // 1 = use meas_rate directly for D-term, 0 = finite-diff measurement
+        dt_s: f32;
+    }
+
+    data AxisOutput {
+        channel_id: u32;
+        command: f32;
+        error: f32;
+        p_term: f32;
+        i_term: f32;
+        d_term: f32;
+        saturated: u32;
+    }
+
+    interface IAxisController {
+        fn configure_channel(self: AxisCtrlHandle, gains: AxisGains) -> bool;
+        fn reset_channel(self: AxisCtrlHandle, channel_id: u32) -> bool;
+        fn reset_all(self: AxisCtrlHandle) -> bool;
+        fn step_channel(self: AxisCtrlHandle, req: AxisSetpoint, out_res: mut AxisOutput) -> bool;
+    }
+}

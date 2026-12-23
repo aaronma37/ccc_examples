@@ -1,0 +1,23 @@
+// Layer 2 Contract: Cross-Thread Joint Command Batch (GPU Planner <-> RT Safety Shield)
+contract ArmCmdStream @ v1 {
+    opaque ArmCmdHandle;
+
+    data ArmCmd {
+        agent_id: u32;
+        qd_des: f32[7];
+        fitness: f32;
+        min_clearance_m: f32;
+        in_fallback: u8;
+    }
+
+    data ArmCmdBatch {
+        stamp: TimestampNs;
+        seq: u32;
+        count: u32;
+        cmds: ArmCmd[64];
+    }
+
+    interface IArmCmdSink {
+        fn on_cmds(self: ArmCmdHandle, batch: ArmCmdBatch) -> bool;
+    }
+}

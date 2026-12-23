@@ -1,0 +1,125 @@
+// Layer 2 Contract: Ornithopter 6-DOF Flapping-Wing Plant, Sensors & Telemetry
+contract OrnithopterSim @ v1 {
+    opaque PlantHandle;
+    opaque VizSinkHandle;
+
+    // Flight control actuator commands to the flapping-wing plant.
+    data OrnithopterCmd {
+        flap_freq_hz: f32;        // Wingbeat frequency (Hz), e.g. 2.5 .. 7.5
+        flap_amp_rad: f32;        // Wingbeat half-amplitude (rad), e.g. 0.2 .. 0.85
+        wing_pitch_bias_rad: f32; // Collective wing incidence bias (rad)
+        elevator_rad: f32;        // Tail elevator deflection (rad, + = nose up)
+        rudder_rad: f32;          // Tail rudder deflection (rad, + = yaw left)
+        roll_asym_rad: f32;       // Differential wing twist/amplitude (rad, + = roll right)
+        glide_mode: u32;          // 1 = lock wings level for gliding/soaring
+    }
+
+    // Ground-truth 6-DOF physical state + wing articulation + aerodynamic forces.
+    data OrnithopterState {
+        stamp: TimestampNs;
+        pos: Vec3f;
+        quat: Quatf;
+        vel_world: Vec3f;
+        omega_body: Vec3f;
+        flap_phase_rad: f32;
+        left_flap_rad: f32;
+        right_flap_rad: f32;
+        left_outer_rad: f32;
+        right_outer_rad: f32;
+        left_twist_rad: f32;
+        right_twist_rad: f32;
+        elevator_rad: f32;
+        rudder_rad: f32;
+        lift_n: f32;
+        thrust_n: f32;
+        drag_n: f32;
+        airspeed_mps: f32;
+        aoa_rad: f32;
+        wind_world: Vec3f;
+        power_w: f32;
+        on_ground: u32;
+    }
+
+    // Raw noisy onboard sensors: 100 Hz 6-axis IMU (with wingbeat vibration) + 10 Hz GPS.
+    data OrnithopterSensors {
+        stamp: TimestampNs;
+        accel_raw_mps2: Vec3f;
+        gyro_raw_rps: Vec3f;
+        gps_pos: Vec3f;
+        gps_vel: Vec3f;
+        gps_quat: Quatf;
+        gps_valid: u32;
+        gps_pos_std_m: f32;
+        gps_vel_std_mps: f32;
+        gps_rot_std_rad: f32;
+    }
+
+    // Compact frame streamed over SPSC async bridge from flight_rt -> viz_ui.
+    // kind:
+    //   0 = TELEMETRY_FRAME (live bird state + ESKF + GPS + aero + HUD metrics)
+    //   1 = OBSTACLE_BOX    (static 3D box obstacle: pos=center, vel_world=half_extents)
+    //   2 = PATH_POINT      (planned 3D trajectory sample: pos=point, index=seq, total=count)
+    data OrnithopterVizFrame {
+        stamp: TimestampNs;
+        kind: u32;
+        seq: u32;
+        total: u32;
+
+        // Ground-truth bird pose & motion
+        pos: Vec3f;
+        quat: Quatf;
+        vel_world: Vec3f;
+        wind_world: Vec3f;
+
+        // Articulation
+        flap_phase_rad: f32;
+        left_flap_rad: f32;
+        right_flap_rad: f32;
+        left_outer_rad: f32;
+        right_outer_rad: f32;
+        left_twist_rad: f32;
+        right_twist_rad: f32;
+        elevator_rad: f32;
+        rudder_rad: f32;
+
+        // Aerodynamics & power
+        flap_freq_hz: f32;
+        lift_n: f32;
+        thrust_n: f32;
+        drag_n: f32;
+        airspeed_mps: f32;
+        aoa_rad: f32;
+        power_w: f32;
+
+        // ESKF state estimate & GPS fix
+        est_pos: Vec3f;
+        est_quat: Quatf;
+        est_confidence: f32;
+        est_pos_err_m: f32;
+        gps_pos: Vec3f;
+        gps_fresh: u32;
+
+        // IMU vibration rejection telemetry (raw vs biquad-filtered accel Z)
+        accel_z_raw: f32;
+        accel_z_filt: f32;
+
+        // Guidance & status
+        target_pos: Vec3f;
+        flight_mode: u32;     // 0=LAUNCH, 1=CLIMB, 2=CRUISE, 3=SOAR/GLIDE, 4=SAFETY_RECOVERY
+        safety_mode: u32;
+        glide_active: u32;
+        paused: u32;
+    }
+
+    interface IOrnithopterPlant {
+        fn reset(self: PlantHandle, init_pos: Vec3f, init_vel: Vec3f, yaw_rad: f32) -> bool;
+        fn step(self: PlantHandle, stamp: TimestampNs, cmd: OrnithopterCmd, dt_s: f32) -> bool;
+        fn inject_gust(self: PlantHandle, gust_world: Vec3f, duration_s: f32) -> bool;
+        fn get_state(self: PlantHandle, out_state: mut OrnithopterState) -> bool;
+        fn get_sensors(self: PlantHandle, out_sensors: mut OrnithopterSensors) -> bool;
+    }
+
+    interface IOrnithopterVizSink {
+        fn on_viz_frame(self: VizSinkHandle, frame: OrnithopterVizFrame) -> bool;
+    }
+}

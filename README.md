@@ -6,6 +6,12 @@ Example multi-repo robotics stacks built out-of-tree against the **ccc Core SDK*
 
 ## Repository Layout
 
+### 0. Canonical CONOPS-Agnostic General Robotics Core Stack
+Foundational contracts and zero-heap RT-safe plugins reusable across any robotics stack (UAVs, UGVs, manipulators, legged robots, marine/AUVs):
+- **`robotics_core_contracts/`** *(Layer 2)* — 14 locked canonical contracts covering frames, state, safety, diagnostics, system and observation models, filtering, configuration spaces, planning, trajectories, and control. Generates cross-thread SPSC bridges for state estimate, safety status, diagnostics, and filter status.
+- **`robotics_core_plugins/`** *(Layer 3 + Leaf)* — Implements all 23 listed plugin targets across frames/safety/diagnostics, plant and observation models, EKF/UKF/ESKF estimation, signal filtering, C-space and A*/RRT*/PRM planning, cubic/minimum-jerk trajectories, Pure Pursuit/Stanley tracking, and LQR/MPC/iLQR control. The C99 leaf libraries include SE(3), control, linear algebra, and trajectory math.
+- **`demo_robotics_core/`** *(Layer 4 Integration Tests)* — Includes deterministic topologies for the foundational stack, estimation, planning, trajectory/tracking, and MIMO control. Run the main bridge test with `./run.sh --replay --ticks 400 --metrics`.
+
 ### 1. Multi-Agent 3D Perception & Navigation Stack
 See [DESIGN.md](DESIGN.md) for the full architecture.
 - **`robotics_contracts/`** *(Layer 2)* — Reusable stack-agnostic IDL contracts (`WorldScene@v1`, `RangeScan@v1`, `ObstacleMap@v1`, `MotionControl@v1`, `VizStream@v1`, `SimControl@v1`) + auto-generated cross-thread SPSC async bridges (`viz_stream_tx/rx`, `sim_control_tx/rx`).

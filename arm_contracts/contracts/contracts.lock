@@ -1,0 +1,8 @@
+# ccc Layer 2 Contract Immutability Lockfile
+# Format: <ContractName> <version> <canonical_ast_sha256>
+# Modifying an existing locked contract in place fails ccc_idl compilation immediately.
+ArmCmdStream v1 931f81e9bcc5e52f57fa57f712a1a920851327523c7e000691cc45940cca9fac
+ArmVizStream v1 f74a82569d34c286147fbeca263c8e5368b60355313f7db818640ea908e1503b
+ArmWorldApi  v1 a5bf576efce4bf323e3328e51880fc7f516657192de3871b04db85b874f53054
+RheaDebug    v1 8934adf4963bdd9a43aeccff511dd0121840c024c811d7fe3a61e12bfd5a5370
+VkContext    v1 9eb6c7993300e10e73138695d37d087c1231123cb38a2875dc8ac47ea192d3df

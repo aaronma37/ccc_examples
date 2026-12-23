@@ -1,0 +1,54 @@
+// Layer 2 Canonical Contract: Kinodynamic Motion Profile & Trajectory Generator
+// CONOPS-agnostic velocity- and acceleration-limited 1D (joint/scalar) & 3D (Cartesian) profiler.
+contract MotionProfile @ v1 {
+    opaque ProfilerHandle;
+
+    data ProfileLimits {
+        max_vel: f32;
+        max_accel: f32;
+        max_jerk: f32; // Optional jerk limit (0 = trapezoidal acceleration profile)
+    }
+
+    data ProfileGoal1D {
+        channel_id: u32;
+        start_pos: f32;
+        start_vel: f32;
+        target_pos: f32;
+        target_vel: f32;
+        limits: ProfileLimits;
+    }
+
+    data ProfileState1D {
+        channel_id: u32;
+        t_s: f32;
+        total_duration_s: f32;
+        pos: f32;
+        vel: f32;
+        accel: f32;
+        finished: u32;
+    }
+
+    data ProfileGoal3D {
+        group_id: u32;
+        start_pos: Vec3f;
+        target_pos: Vec3f;
+        limits: ProfileLimits;
+    }
+
+    data ProfileState3D {
+        group_id: u32;
+        t_s: f32;
+        total_duration_s: f32;
+        pos: Vec3f;
+        vel: Vec3f;
+        accel: Vec3f;
+        finished: u32;
+    }
+
+    interface IMotionProfiler {
+        fn plan_1d(self: ProfilerHandle, goal: ProfileGoal1D, out_duration_s: mut f32) -> bool;
+        fn sample_1d(self: ProfilerHandle, channel_id: u32, t_s: f32, out_state: mut ProfileState1D) -> bool;
+        fn plan_3d(self: ProfilerHandle, goal: ProfileGoal3D, out_duration_s: mut f32) -> bool;
+        fn sample_3d(self: ProfilerHandle, group_id: u32, t_s: f32, out_state: mut ProfileState3D) -> bool;
+    }
+}

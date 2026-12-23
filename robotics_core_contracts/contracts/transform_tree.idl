@@ -1,0 +1,53 @@
+// Layer 2 Canonical Contract: Coordinate Frame Transform Tree (SE(3) TF)
+// CONOPS-agnostic rigid-body frame graph for any robotics stack.
+contract TransformTree @ v1 {
+    opaque TfHandle;
+
+    // A rigid transform T_{parent <- child} expressing child frame in parent frame.
+    // Convention: p_parent = R(quat) * p_child + pos.
+    // Frame IDs are user-assigned u32 identifiers (e.g., 0=world, 1=odom, 2=base_link, ...).
+    data TransformSample {
+        stamp: TimestampNs;
+        parent_frame: u32;
+        child_frame: u32;
+        is_static: u32; // 0 = dynamic (timestamped), 1 = static (time-invariant)
+        pos: Vec3f;
+        quat: Quatf;
+    }
+
+    // Result of looking up T_{target <- source} (transforms points from source to target).
+    data TransformResult {
+        stamp: TimestampNs;
+        valid: u32;
+        is_static: u32;
+        pos: Vec3f;
+        quat: Quatf;
+    }
+
+    interface ITransformTree {
+        fn set_transform(self: TfHandle, tf: TransformSample) -> bool;
+        fn lookup_transform(
+            self: TfHandle,
+            target_frame: u32,
+            source_frame: u32,
+            query_stamp: TimestampNs,
+            out_tf: mut TransformResult
+        ) -> bool;
+        fn transform_point(
+            self: TfHandle,
+            target_frame: u32,
+            source_frame: u32,
+            pt_in: Vec3f,
+            out_pt: mut Vec3f
+        ) -> bool;
+        fn transform_vector(
+            self: TfHandle,
+            target_frame: u32,
+            source_frame: u32,
+            vec_in: Vec3f,
+            out_vec: mut Vec3f
+        ) -> bool;
+        fn can_transform(self: TfHandle, target_frame: u32, source_frame: u32) -> bool;
+        fn get_frame_count(self: TfHandle) -> u32;
+    }
+}

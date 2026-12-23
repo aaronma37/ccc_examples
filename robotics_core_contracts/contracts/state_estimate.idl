@@ -1,0 +1,57 @@
+// Layer 2 Canonical Contract: 6-DOF State Estimation & Odometry Fusion
+// CONOPS-agnostic pose, twist, IMU, and covariance contract for any robot platform.
+contract StateEstimate @ v1 {
+    opaque EstimatorHandle;
+    opaque StateSinkHandle;
+
+    // Raw or calibrated 6-axis IMU sample in body/sensor frame.
+    // valid_flags: bit 0 = accel valid, bit 1 = gyro valid.
+    data ImuMeasurement {
+        stamp: TimestampNs;
+        frame_id: u32;
+        accel_mps2: Vec3f;
+        gyro_rps: Vec3f;
+        valid_flags: u32;
+    }
+
+    // External pose/odometry update (VIO, LiDAR odom, GNSS, mocap, wheel odom, kinematics).
+    data PoseMeasurement {
+        stamp: TimestampNs;
+        frame_id: u32;
+        pos: Vec3f;
+        quat: Quatf;
+        vel: Vec3f;
+        pos_std_m: f32;
+        rot_std_rad: f32;
+        vel_std_mps: f32;
+        has_vel: u32;
+    }
+
+    // Canonical 6-DOF fused robot state estimate (pose + twist + diagonal variance).
+    data RobotState {
+        stamp: TimestampNs;
+        parent_frame: u32;
+        child_frame: u32;
+        pos: Vec3f;
+        quat: Quatf;
+        vel_world: Vec3f;
+        omega_body: Vec3f;
+        pos_var: Vec3f;
+        rot_var: Vec3f;
+        gyro_bias: Vec3f;
+        confidence: f32;
+        converged: u32;
+    }
+
+    interface IStateEstimator {
+        fn reset(self: EstimatorHandle, init_state: RobotState) -> bool;
+        fn predict_imu(self: EstimatorHandle, imu: ImuMeasurement, dt_s: f32) -> bool;
+        fn update_pose(self: EstimatorHandle, meas: PoseMeasurement) -> bool;
+        fn get_state(self: EstimatorHandle, out_state: mut RobotState) -> bool;
+    }
+
+    // Push-style sink interface for auto-generated cross-thread SPSC async bridges.
+    interface IStateSink {
+        fn on_state(self: StateSinkHandle, state: RobotState) -> bool;
+    }
+}

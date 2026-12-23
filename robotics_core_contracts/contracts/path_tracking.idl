@@ -1,0 +1,55 @@
+// Layer 2 Canonical Contract: Geometric Path Tracking for Ground / Surface Vehicles
+// CONOPS-agnostic tracker interface converting a reference path + vehicle pose into
+// speed and curvature/steering commands. Providers include Pure Pursuit, Stanley,
+// Regulated Pure Pursuit, and rear-wheel feedback. Works for any planar-motion
+// platform (UGV, AGV, USV, legged base, fixed-altitude aerial) moving in world XY.
+//
+// Conventions:
+//   - World frame is right-handed; yaw is CCW about +Z, radians, wrapped to [-pi, pi].
+//   - TrackPoint.speed is the desired speed at that point (m/s, >= 0); the tracker
+//     may reduce it (curvature/approach regulation) but never exceeds it.
+//   - Commands are given in three equivalent forms so the integrator can drive any
+//     actuation model: curvature (1/m), yaw rate (rad/s, = speed * curvature), and
+//     front-wheel steering angle for a kinematic bicycle with the tracker's wheelbase.
+//   - target_index is the index of the path point currently being tracked.
+//
+// algorithm_id: 1 = Pure Pursuit, 2 = Stanley, 3 = Regulated Pure Pursuit,
+//               4 = Rear-wheel feedback, >= 100 = vendor-specific.
+contract PathTracking @ v1 {
+    opaque TrackerHandle;
+
+    data TrackPoint {
+        pos: Vec3f;
+        yaw: f32;
+        speed: f32;
+    }
+
+    data VehicleState {
+        stamp: TimestampNs;
+        pos: Vec3f;
+        yaw: f32;
+        speed: f32;
+        yaw_rate: f32;
+    }
+
+    data TrackingCommand {
+        stamp: TimestampNs;
+        algorithm_id: u32;
+        speed_cmd: f32;
+        curvature_cmd: f32;
+        yaw_rate_cmd: f32;
+        steer_cmd: f32;
+        cross_track_error: f32;  // Signed lateral error (m, + => path is to the left)
+        heading_error: f32;      // path_yaw - vehicle_yaw, wrapped (rad)
+        target_index: u32;
+        target_point: Vec3f;     // Lookahead / nearest reference point used
+        finished: u32;           // 1 => within goal tolerance of the final point
+    }
+
+    interface IPathTracker {
+        fn set_path(self: TrackerHandle, points: []const TrackPoint) -> bool;
+        fn clear_path(self: TrackerHandle) -> bool;
+        fn get_path_length(self: TrackerHandle) -> u32;
+        fn compute(self: TrackerHandle, state: VehicleState, dt_s: f32, out_cmd: mut TrackingCommand) -> bool;
+    }
+}

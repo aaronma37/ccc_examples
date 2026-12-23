@@ -1,0 +1,70 @@
+// Layer 2 Canonical Contract: Safety Supervisor, Heartbeat Watchdog & E-Stop
+// CONOPS-agnostic deterministic safety monitor for any autonomous or teleoperated robot.
+contract SafetyMonitor @ v1 {
+    opaque SafetyHandle;
+    opaque SafetySinkHandle;
+
+    // Operating modes (SafetyStatus.mode):
+    //   0 = INIT
+    //   1 = STANDBY
+    //   2 = ARMED
+    //   3 = ACTIVE
+    //   4 = DEGRADED
+    //   5 = ESTOP
+    //   6 = FAULT
+    //
+    // Fault bitmask (SafetyStatus.fault_mask):
+    //   0x01 = HEARTBEAT_TIMEOUT
+    //   0x02 = GEOFENCE_BREACH
+    //   0x04 = SPEED_LIMIT
+    //   0x08 = TILT_LIMIT
+    //   0x10 = EXTERNAL_ESTOP
+    //   0x20 = SUBSYSTEM_FAULT
+
+    data HeartbeatSpec {
+        source_id: u32;
+        timeout_ms: u32;
+        critical: u32; // 1 = timeout latches ESTOP, 0 = timeout transitions to DEGRADED
+    }
+
+    data SafetyEnvelope {
+        min_bounds: Vec3f;
+        max_bounds: Vec3f;
+        max_speed_mps: f32;
+        max_tilt_rad: f32;
+        enforce_bounds: u32;
+    }
+
+    data SafetyKinematicSample {
+        stamp: TimestampNs;
+        pos: Vec3f;
+        vel: Vec3f;
+        quat: Quatf;
+    }
+
+    data SafetyStatus {
+        stamp: TimestampNs;
+        mode: u32;
+        fault_mask: u32;
+        estop_latched: u32;
+        active_heartbeats: u32;
+        timed_out_count: u32;
+        last_fault_source: u32;
+    }
+
+    interface ISafetySupervisor {
+        fn register_heartbeat(self: SafetyHandle, spec: HeartbeatSpec) -> bool;
+        fn kick_heartbeat(self: SafetyHandle, source_id: u32, stamp: TimestampNs, subsystem_ok: u32) -> bool;
+        fn set_envelope(self: SafetyHandle, env: SafetyEnvelope) -> bool;
+        fn check_kinematics(self: SafetyHandle, sample: SafetyKinematicSample) -> bool;
+        fn request_mode(self: SafetyHandle, requested_mode: u32, stamp: TimestampNs) -> bool;
+        fn trigger_estop(self: SafetyHandle, source_id: u32, stamp: TimestampNs) -> bool;
+        fn clear_estop(self: SafetyHandle, stamp: TimestampNs) -> bool;
+        fn evaluate(self: SafetyHandle, now_stamp: TimestampNs, out_status: mut SafetyStatus) -> bool;
+    }
+
+    // Push-style sink interface for cross-thread safety status telemetry.
+    interface ISafetyStatusSink {
+        fn on_safety_status(self: SafetySinkHandle, status: SafetyStatus) -> bool;
+    }
+}

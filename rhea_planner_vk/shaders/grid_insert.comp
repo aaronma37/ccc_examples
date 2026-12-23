@@ -1,0 +1,50 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuArmState {
+    vec4 q0_3;
+    vec4 q4_6_yaw;
+    vec4 qd0_3;
+    vec4 qd4_6_flags;
+    vec4 base_pos_r;
+    vec4 target_pos;
+    vec4 ee_pos_dist;
+    vec4 metrics;
+};
+
+layout(std430, binding = 0) readonly buffer ArmsBuf {
+    GpuArmState arms[];
+};
+
+layout(std430, binding = 1) buffer GridCountsBuf {
+    uint counts[];
+};
+
+layout(std430, binding = 2) buffer GridCellsBuf {
+    uint cells[]; // bucket * 16 + slot
+};
+
+layout(push_constant) uniform GridPC {
+    uint agent_count;
+    uint bucket_mask; // 511
+    float cell_size;  // 1.6 m
+} pc;
+
+uint hash_cell(ivec3 c, uint mask) {
+    uint h = uint(c.x * 73856093) ^ uint(c.y * 19349663) ^ uint(c.z * 83492791);
+    return h & mask;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.agent_count) return;
+
+    vec3 p = arms[idx].base_pos_r.xyz;
+    ivec3 cell = ivec3(floor(p / pc.cell_size));
+    uint b = hash_cell(cell, pc.bucket_mask);
+    uint slot = atomicAdd(counts[b], 1u);
+    if (slot < 16u) {
+        cells[b * 16u + slot] = idx;
+    }
+}
