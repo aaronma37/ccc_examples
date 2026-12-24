@@ -1,0 +1,31 @@
+// Layer 2 Contract: Live GPU-Parallel RL Training Dashboard Metrics
+contract SpaceTrainViz @ v1 {
+    opaque SpaceTrainVizHandle;
+
+    data TrainMetricsFrame {
+        stamp: TimestampNs;
+        iter: u32;
+        env_count: u32;
+        horizon_steps: u32;
+        mode: u32;               // 0 = Solo Acrobatics, 1 = 1v1 Dogfight League
+        mean_return: f32;
+        best_return: f32;
+        p10_return: f32;
+        p50_return: f32;
+        p90_return: f32;
+        win_rate: f32;           // 0..1 (1v1 win rate or solo survival/clear rate)
+        eval_score: f32;
+        eval_gates: u32;
+        league_pool: u32;
+        promoted: u8;            // 1 when a new League champion was promoted this iter
+        iter_ms: f32;
+        env_steps_per_sec: f32;
+        total_env_steps_m: f32;
+        heatmap_count: u32;      // number of active cells in heatmap[] (up to 2048)
+        heatmap: u8[2048];       // 64x32 per-env return intensity (0=crash/low .. 255=best)
+    }
+
+    interface ISpaceTrainVizSink {
+        fn on_train_metrics(self: SpaceTrainVizHandle, frame: TrainMetricsFrame) -> bool;
+    }
+}

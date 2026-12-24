@@ -1,0 +1,339 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuShipState {
+    vec4  pos_fuel;      // xyz = pos, w = fuel_kg
+    vec4  vel_thr;       // xyz = vel, w = throttle_act
+    vec4  quat;          // xyzw
+    vec4  omega_therm;   // xyz = omega, w = thermal
+    vec4  wheel_h_score; // xyz = wheel_h, w = score
+    vec4  gimbal_pad;    // x = gimbal[0], y = gimbal[1], zw = pad
+    uvec4 flags;         // x = rcs_fault_mask, y = next_gate_idx, z = gates_cleared, w = crashed
+    uvec4 meta;          // x = env_id, y = seed, zw = pad
+};
+
+struct GpuGravityBody {
+    vec4 pos_mu;         // xyz = pos, w = mu
+    vec4 vel_j2;         // xyz = vel, w = j2
+    vec4 orb;            // x = radius, y = orbit_radius, z = orbit_omega, w = orbit_phase0
+};
+
+struct GpuRingGate {
+    vec4  pos_r;         // xyz = pos, w = radius
+    vec4  quat;          // xyzw
+    vec4  orb;           // x = req_bank_rad, y = orbit_radius, z = orbit_omega, w = orbit_phase0
+    uvec4 flags_pad;     // x = gate_flags
+};
+
+struct GpuSpaceCmd {
+    vec4  main_gimbal;   // x = main_throttle, y = gimbal_des[0], z = gimbal_des[1], w = pad
+    vec4  wheel_torque;  // xyz = wheel_torque, w = pad
+    uvec4 rcs_bits_pad;  // x = rcs_bits
+};
+
+layout(std430, binding = 0) buffer ShipsBuf  { GpuShipState   ships[];  };
+layout(std430, binding = 1) buffer BodiesBuf { GpuGravityBody bodies[]; };
+layout(std430, binding = 2) buffer GatesBuf  { GpuRingGate    gates[];  };
+layout(std430, binding = 3) buffer CmdsBuf   { GpuSpaceCmd    cmds[];   };
+layout(std430, binding = 4) buffer SnapBuf   { GpuShipState   snap[];   };
+
+layout(push_constant) uniform PushConst {
+    uint  env_count;
+    uint  body_count;
+    uint  gate_count;
+    uint  substeps;
+    float dt_s;
+    float sim_time_s;
+    uint  mode; // 0 = step_rk4, 1 = fork_all_from_snap[0], 2 = save_hero_to_snap[0], 3 = restore_hero_from_snap[0]
+} pc;
+
+const float ORB_DRY_MASS      = 120.0;
+const float ORB_FUEL_MAX      = 80.0;
+const float ORB_F_MAIN        = 4500.0;
+const float ORB_ISP_G0        = 320.0 * 9.80665;
+const float ORB_TAU_SPOOL     = 0.08;
+const float ORB_GIMBAL_MAX    = 0.21;
+const float ORB_GIMBAL_RATE   = 2.5;
+const float ORB_WHEEL_TAU_MAX = 25.0;
+const float ORB_WHEEL_H_MAX   = 18.0;
+const float ORB_RCS_TORQUE_PY = 180.0;
+const float ORB_RCS_TORQUE_R  = 120.0;
+const float ORB_RCS_FORCE_TR  = 250.0;
+const float ORB_RCS_MDOT      = 0.035;
+const float ORB_SHIP_RADIUS   = 2.2;
+
+const uint ORB_GATE_RETRO_FLIP = 2u;
+const uint ORB_GATE_MOVING     = 4u;
+
+vec4 q_norm(vec4 q) {
+    float n = length(q);
+    return (n < 1e-8) ? vec4(0.0, 0.0, 0.0, 1.0) : (q / n);
+}
+
+vec3 q_rot(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 q_rot_inv(vec4 q, vec3 v) {
+    return q_rot(vec4(-q.xyz, q.w), v);
+}
+
+vec3 compute_inertia(float fuel_kg) {
+    float f = clamp(fuel_kg / ORB_FUEL_MAX, 0.0, 1.0);
+    return vec3(95.0 + 45.0 * f, 140.0 + 75.0 * f, 155.0 + 85.0 * f);
+}
+
+struct Deriv {
+    vec3  dp;
+    vec3  dv;
+    vec4  dq;
+    vec3  domega;
+    vec3  dh_wheel;
+    float dthrottle;
+    vec2  dgimbal;
+    float dfuel;
+};
+
+void eval_gravity(vec3 pos, vec4 q, vec3 I_diag, float t_s, out vec3 accel, out vec3 tau_gg) {
+    accel = vec3(0.0);
+    tau_gg = vec3(0.0);
+    uint n = min(pc.body_count, 8u);
+    for (uint i = 0u; i < n; ++i) {
+        vec3 b_pos = bodies[i].pos_mu.xyz;
+        float mu = bodies[i].pos_mu.w;
+        float j2 = bodies[i].vel_j2.w;
+        float rad = bodies[i].orb.x;
+        float orb_r = bodies[i].orb.y;
+        float orb_w = bodies[i].orb.z;
+        float orb_p = bodies[i].orb.w;
+        if (orb_r > 0.0 && orb_w != 0.0) {
+            float ang = orb_p + orb_w * t_s;
+            b_pos = vec3(orb_r * cos(ang), orb_r * sin(ang), 0.0);
+        }
+
+        vec3 r = pos - b_pos;
+        float r2 = dot(r, r);
+        float eps = rad * 0.25 + 1.0;
+        float r2_soft = r2 + eps * eps;
+        float r_dist = sqrt(r2_soft);
+        float inv_r3 = 1.0 / (r2_soft * r_dist);
+
+        accel += r * (-mu * inv_r3);
+
+        if (j2 > 0.0) {
+            float z2_r2 = (r.z * r.z) / r2_soft;
+            float re2_r2 = (rad * rad) / r2_soft;
+            float factor = 1.5 * j2 * mu * re2_r2 * inv_r3;
+            float xy_scale = 1.0 - 5.0 * z2_r2;
+            float z_scale  = 3.0 - 5.0 * z2_r2;
+            accel.x -= factor * r.x * xy_scale;
+            accel.y -= factor * r.y * xy_scale;
+            accel.z -= factor * r.z * z_scale;
+        }
+
+        vec3 r_body = q_rot_inv(q, r);
+        float rb_len = length(r_body);
+        if (rb_len > 1e-4) {
+            vec3 r_hat = r_body / rb_len;
+            vec3 Ir = I_diag * r_hat;
+            tau_gg += cross(r_hat, Ir) * (3.0 * mu * inv_r3);
+        }
+    }
+}
+
+Deriv eval_deriv(GpuShipState s, GpuSpaceCmd cmd, float t_s) {
+    Deriv d;
+    float fuel = max(s.pos_fuel.w, 0.0);
+    float mass = ORB_DRY_MASS + fuel;
+    vec3 I_diag = compute_inertia(fuel);
+    vec4 q = q_norm(s.quat);
+    vec3 w = s.omega_therm.xyz;
+
+    d.dq = vec4(
+        0.5 * ( q.w * w.x + q.y * w.z - q.z * w.y),
+        0.5 * ( q.w * w.y - q.x * w.z + q.z * w.x),
+        0.5 * ( q.w * w.z + q.x * w.y - q.y * w.x),
+        0.5 * (-q.x * w.x - q.y * w.y - q.z * w.z)
+    );
+
+    float thr_cmd = (fuel > 0.0) ? clamp(cmd.main_gimbal.x, 0.0, 1.0) : 0.0;
+    d.dthrottle = (thr_cmd - s.vel_thr.w) / ORB_TAU_SPOOL;
+    vec2 g_des = clamp(cmd.main_gimbal.yz, vec2(-ORB_GIMBAL_MAX), vec2(ORB_GIMBAL_MAX));
+    d.dgimbal = clamp((g_des - s.gimbal_pad.xy) * 15.0, vec2(-ORB_GIMBAL_RATE), vec2(ORB_GIMBAL_RATE));
+
+    float f_main = (fuel > 0.0) ? (s.vel_thr.w * ORB_F_MAIN) : 0.0;
+    float gp = s.gimbal_pad.x;
+    float gy = s.gimbal_pad.y;
+    vec3 f_main_body = vec3(
+        f_main * cos(gp) * cos(gy),
+        f_main * sin(gy),
+        f_main * sin(gp) * cos(gy)
+    );
+    vec3 tau_main = cross(vec3(-1.8, 0.0, 0.0), f_main_body);
+
+    uint rcs = (fuel > 0.0) ? (cmd.rcs_bits_pad.x & (~s.flags.x) & 0x0FFFu) : 0u;
+    vec3 f_rcs = vec3(0.0);
+    vec3 tau_rcs = vec3(0.0);
+    float rcs_cnt = 0.0;
+    if ((rcs & (1u << 0u)) != 0u) { tau_rcs.z += ORB_RCS_TORQUE_PY; rcs_cnt += 1.0; }
+    if ((rcs & (1u << 1u)) != 0u) { tau_rcs.z -= ORB_RCS_TORQUE_PY; rcs_cnt += 1.0; }
+    if ((rcs & (1u << 2u)) != 0u) { tau_rcs.y += ORB_RCS_TORQUE_PY; rcs_cnt += 1.0; }
+    if ((rcs & (1u << 3u)) != 0u) { tau_rcs.y -= ORB_RCS_TORQUE_PY; rcs_cnt += 1.0; }
+    if ((rcs & (1u << 4u)) != 0u) { tau_rcs.x += ORB_RCS_TORQUE_R;  rcs_cnt += 1.0; }
+    if ((rcs & (1u << 5u)) != 0u) { tau_rcs.x -= ORB_RCS_TORQUE_R;  rcs_cnt += 1.0; }
+    if ((rcs & (1u << 6u)) != 0u) { f_rcs.x   += ORB_RCS_FORCE_TR;  rcs_cnt += 1.0; }
+    if ((rcs & (1u << 7u)) != 0u) { f_rcs.x   -= ORB_RCS_FORCE_TR;  rcs_cnt += 1.0; }
+    if ((rcs & (1u << 8u)) != 0u) { f_rcs.y   += ORB_RCS_FORCE_TR;  rcs_cnt += 1.0; }
+    if ((rcs & (1u << 9u)) != 0u) { f_rcs.y   -= ORB_RCS_FORCE_TR;  rcs_cnt += 1.0; }
+    if ((rcs & (1u << 10u))!= 0u) { f_rcs.z   += ORB_RCS_FORCE_TR;  rcs_cnt += 1.0; }
+    if ((rcs & (1u << 11u))!= 0u) { f_rcs.z   -= ORB_RCS_FORCE_TR;  rcs_cnt += 1.0; }
+
+    vec3 wt = clamp(cmd.wheel_torque.xyz, vec3(-ORB_WHEEL_TAU_MAX), vec3(ORB_WHEEL_TAU_MAX));
+    vec3 wh = s.wheel_h_score.xyz;
+    if ((wh.x >= ORB_WHEEL_H_MAX && wt.x > 0.0) || (wh.x <= -ORB_WHEEL_H_MAX && wt.x < 0.0)) wt.x = 0.0;
+    if ((wh.y >= ORB_WHEEL_H_MAX && wt.y > 0.0) || (wh.y <= -ORB_WHEEL_H_MAX && wt.y < 0.0)) wt.y = 0.0;
+    if ((wh.z >= ORB_WHEEL_H_MAX && wt.z > 0.0) || (wh.z <= -ORB_WHEEL_H_MAX && wt.z < 0.0)) wt.z = 0.0;
+    d.dh_wheel = wt;
+
+    vec3 a_grav, tau_gg;
+    eval_gravity(s.pos_fuel.xyz, q, I_diag, t_s, a_grav, tau_gg);
+
+    vec3 f_world = q_rot(q, f_main_body + f_rcs);
+    d.dp = s.vel_thr.xyz;
+    d.dv = a_grav + f_world / mass;
+
+    vec3 H_total = I_diag * w + wh;
+    vec3 gyro = cross(w, H_total);
+    vec3 tau_net = (tau_main + tau_rcs + tau_gg) - wt - gyro;
+    d.domega = tau_net / I_diag;
+    d.dfuel = -(f_main / ORB_ISP_G0 + rcs_cnt * ORB_RCS_MDOT);
+    return d;
+}
+
+GpuShipState apply_deriv(GpuShipState base, Deriv d, float h) {
+    GpuShipState dst = base;
+    dst.pos_fuel.xyz  = base.pos_fuel.xyz + d.dp * h;
+    dst.pos_fuel.w    = clamp(base.pos_fuel.w + d.dfuel * h, 0.0, ORB_FUEL_MAX);
+    dst.vel_thr.xyz   = base.vel_thr.xyz + d.dv * h;
+    dst.vel_thr.w     = clamp(base.vel_thr.w + d.dthrottle * h, 0.0, 1.0);
+    dst.quat          = q_norm(base.quat + d.dq * h);
+    dst.omega_therm.xyz = base.omega_therm.xyz + d.domega * h;
+    dst.wheel_h_score.xyz = clamp(base.wheel_h_score.xyz + d.dh_wheel * h, vec3(-ORB_WHEEL_H_MAX), vec3(ORB_WHEEL_H_MAX));
+    dst.gimbal_pad.xy = clamp(base.gimbal_pad.xy + d.dgimbal * h, vec2(-ORB_GIMBAL_MAX), vec2(ORB_GIMBAL_MAX));
+    return dst;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+
+    if (pc.mode == 1u) {
+        if (id < pc.env_count) {
+            ships[id] = snap[0];
+            ships[id].meta.x = id;
+        }
+        return;
+    }
+    if (pc.mode == 2u) {
+        if (id == 0u) snap[0] = ships[0];
+        return;
+    }
+    if (pc.mode == 3u) {
+        if (id == 0u) ships[0] = snap[0];
+        return;
+    }
+
+    if (id >= pc.env_count) return;
+
+    GpuShipState s = ships[id];
+    if (s.flags.w != 0u) return; // crashed
+
+    GpuSpaceCmd cmd = cmds[id];
+    float t = pc.sim_time_s;
+    float dt = pc.dt_s;
+
+    for (uint sub = 0u; sub < pc.substeps; ++sub) {
+        vec3 prev_pos = s.pos_fuel.xyz;
+
+        Deriv k1 = eval_deriv(s, cmd, t);
+        Deriv k2 = eval_deriv(apply_deriv(s, k1, 0.5 * dt), cmd, t + 0.5 * dt);
+        Deriv k3 = eval_deriv(apply_deriv(s, k2, 0.5 * dt), cmd, t + 0.5 * dt);
+        Deriv k4 = eval_deriv(apply_deriv(s, k3, dt), cmd, t + dt);
+
+        Deriv kavg;
+        const float w6 = 1.0 / 6.0;
+        kavg.dp        = (k1.dp + 2.0 * k2.dp + 2.0 * k3.dp + k4.dp) * w6;
+        kavg.dv        = (k1.dv + 2.0 * k2.dv + 2.0 * k3.dv + k4.dv) * w6;
+        kavg.dq        = (k1.dq + 2.0 * k2.dq + 2.0 * k3.dq + k4.dq) * w6;
+        kavg.domega    = (k1.domega + 2.0 * k2.domega + 2.0 * k3.domega + k4.domega) * w6;
+        kavg.dh_wheel  = (k1.dh_wheel + 2.0 * k2.dh_wheel + 2.0 * k3.dh_wheel + k4.dh_wheel) * w6;
+        kavg.dthrottle = (k1.dthrottle + 2.0 * k2.dthrottle + 2.0 * k3.dthrottle + k4.dthrottle) * w6;
+        kavg.dgimbal   = (k1.dgimbal + 2.0 * k2.dgimbal + 2.0 * k3.dgimbal + k4.dgimbal) * w6;
+        kavg.dfuel     = (k1.dfuel + 2.0 * k2.dfuel + 2.0 * k3.dfuel + k4.dfuel) * w6;
+
+        s = apply_deriv(s, kavg, dt);
+        s.omega_therm.w = clamp(s.omega_therm.w + (s.vel_thr.w * 0.08 - 0.02) * dt, 0.0, 1.0);
+
+        t += dt;
+
+        // Hard arena out-of-bounds termination (straying > 260m from arena center)
+        if (dot(s.pos_fuel.xyz, s.pos_fuel.xyz) > (260.0 * 260.0)) {
+            s.flags.w = 1u;
+            s.wheel_h_score.w -= 50.0;
+            ships[id] = s;
+            return;
+        }
+
+        // Body collision check
+        uint nb = min(pc.body_count, 8u);
+        for (uint b = 0u; b < nb; ++b) {
+            vec3 b_pos = bodies[b].pos_mu.xyz;
+            float orb_r = bodies[b].orb.y;
+            float orb_w = bodies[b].orb.z;
+            float orb_p = bodies[b].orb.w;
+            if (orb_r > 0.0 && orb_w != 0.0) {
+                float ang = orb_p + orb_w * t;
+                b_pos = vec3(orb_r * cos(ang), orb_r * sin(ang), 0.0);
+            }
+            if (length(s.pos_fuel.xyz - b_pos) < (bodies[b].orb.x + ORB_SHIP_RADIUS)) {
+                s.flags.w = 1u;
+                s.wheel_h_score.w -= 50.0;
+                ships[id] = s;
+                return;
+            }
+        }
+
+        // Gate crossing check
+        uint ng_idx = s.flags.y;
+        if (ng_idx < pc.gate_count) {
+            GpuRingGate g = gates[ng_idx];
+            vec3 g_pos = g.pos_r.xyz;
+            if ((g.flags_pad.x & ORB_GATE_MOVING) != 0u && g.orb.y > 0.0) {
+                float ang = g.orb.w + g.orb.z * t;
+                g_pos = vec3(g.orb.y * cos(ang), g.orb.y * sin(ang), g_pos.z);
+            }
+            vec3 g_norm = q_rot(g.quat, vec3(0.0, 0.0, 1.0));
+            float d0 = dot(prev_pos - g_pos, g_norm);
+            float d1 = dot(s.pos_fuel.xyz - g_pos, g_norm);
+            if ((d0 <= 0.0 && d1 > 0.0) || (d0 >= 0.0 && d1 < 0.0)) {
+                float alpha = clamp(abs(d0) / (abs(d1 - d0) + 1e-6), 0.0, 1.0);
+                vec3 cross_pt = mix(prev_pos, s.pos_fuel.xyz, alpha);
+                if (length(cross_pt - g_pos) <= g.pos_r.w) {
+                    float bonus = 100.0;
+                    if ((g.flags_pad.x & ORB_GATE_RETRO_FLIP) != 0u) {
+                        vec3 nose = q_rot(s.quat, vec3(1.0, 0.0, 0.0));
+                        float vlen = length(s.vel_thr.xyz);
+                        if (vlen > 1.0 && dot(nose, s.vel_thr.xyz / vlen) <= 0.0) {
+                            bonus += 75.0;
+                        }
+                    }
+                    s.wheel_h_score.w += bonus;
+                    s.flags.z += 1u;
+                    s.flags.y = (s.flags.y + 1u) % pc.gate_count;
+                }
+            }
+        }
+    }
+
+    ships[id] = s;
+}

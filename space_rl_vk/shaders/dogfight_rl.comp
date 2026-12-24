@@ -1,0 +1,556 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuShipState {
+    vec4  pos_fuel;      // xyz = pos, w = fuel_kg
+    vec4  vel_thr;       // xyz = vel, w = throttle_act
+    vec4  quat;          // xyzw
+    vec4  omega_therm;   // xyz = omega, w = thermal
+    vec4  wheel_h_score; // xyz = wheel_h, w = score
+    vec4  gimbal_pad;    // x = gimbal[0], y = gimbal[1]
+    uvec4 flags;         // x = rcs_fault_mask, y = next_gate_idx, z = gates_cleared, w = crashed
+    uvec4 meta;
+};
+
+struct GpuGravityBody {
+    vec4 pos_mu;
+    vec4 vel_j2;
+    vec4 orb;
+};
+
+struct GpuSpaceCmd {
+    vec4  main_gimbal;
+    vec4  wheel_torque;
+    uvec4 rcs_bits_pad;
+};
+
+struct GpuCombatState {
+    vec4  stats; // x = hp (0..100), y = heat (0..1), z = prev_dist, w = damage_dealt
+    uvec4 flags; // x = overheated, y = laser_firing, z = opp_pool_idx (99=ScriptedAce), w = kill_recorded
+};
+
+layout(std430, binding = 0) buffer ShipsBuf   { GpuShipState   ships[];   };
+layout(std430, binding = 1) readonly buffer BodiesBuf { GpuGravityBody bodies[]; };
+layout(std430, binding = 2) writeonly buffer CmdsBuf  { GpuSpaceCmd    cmds[];   };
+layout(std430, binding = 3) readonly buffer WeightsBuf { float weights[]; }; // 17 * 6857: slot 0=Blue, 1..16=League
+layout(std430, binding = 4) buffer FitnessBuf { float fitness[]; };
+layout(std430, binding = 5) buffer CombatBuf  { GpuCombatState combat[]; };
+layout(std430, binding = 6) buffer SnapBuf {
+    GpuShipState   snap_ships[2];
+    GpuCombatState snap_combat[2];
+};
+layout(std430, binding = 7) writeonly buffer GhostsBuf { vec4 ghost_pts[]; }; // 64 * 24 vec4
+
+layout(push_constant) uniform PushConst {
+    uint  env_count;
+    uint  body_count;
+    uint  iter_seed;
+    float sim_time_s;
+    float explore_sigma;
+    uint  mode;       // 0=eval+combat, 1=init_1024_matches, 2=snap_hero, 3=fork_from_snap, 4=restore_hero, 5=record_ghost, 6=init_hero_only
+    uint  pool_size;  // active League opponents (0..16)
+    uint  sample_idx; // for mode 5 (0..23) or hero opp_idx for mode 6
+} pc;
+
+const uint OBS_DIM  = 32u;
+const uint HID1_DIM = 64u;
+const uint HID2_DIM = 64u;
+const uint ACT_DIM  = 9u;
+const uint W_STRIDE = 6857u;
+
+const uint OFF_W1 = 0u;
+const uint OFF_B1 = 2048u;
+const uint OFF_W2 = 2112u;
+const uint OFF_B2 = 6208u;
+const uint OFF_W3 = 6272u;
+const uint OFF_B3 = 6848u;
+
+const uint OPP_SCRIPTED_ACE = 99u;
+
+vec3 q_rot(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 q_rot_inv(vec4 q, vec3 v) {
+    return q_rot(vec4(-q.xyz, q.w), v);
+}
+
+vec4 q_norm(vec4 q) {
+    float n = length(q);
+    return (n < 1e-8) ? vec4(0.0, 0.0, 0.0, 1.0) : (q / n);
+}
+
+vec4 q_from_axis_angle(vec3 ax, float rad) {
+    float n = length(ax);
+    if (n < 1e-6) return vec4(0.0, 0.0, 0.0, 1.0);
+    float h = 0.5 * rad;
+    return vec4((ax / n) * sin(h), cos(h));
+}
+
+vec4 q_look_x(vec3 dir) {
+    vec3 d = normalize(dir + vec3(1e-6, 0.0, 0.0));
+    vec3 x_ax = vec3(1.0, 0.0, 0.0);
+    float dp = clamp(dot(x_ax, d), -1.0, 1.0);
+    if (dp > 0.9999) return vec4(0.0, 0.0, 0.0, 1.0);
+    if (dp < -0.9999) return vec4(0.0, 0.0, 1.0, 0.0);
+    return q_norm(q_from_axis_angle(cross(x_ax, d), acos(dp)));
+}
+
+float philox_gauss(uint seed, uint pair_id, uint w_idx) {
+    uint x = seed ^ (pair_id * 0x9E3779B9u) ^ (w_idx * 0x85EBCA6Bu);
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    float u1 = float(x & 0xFFFFu) / 65535.0;
+    float u2 = float((x >> 16u) & 0xFFFFu) / 65535.0;
+    return (u1 + u2 - 1.0) * 2.4494897;
+}
+
+float hash_u01(uint seed, uint a, uint b) {
+    uint x = seed ^ (a * 0x9E3779B9u) ^ (b * 0x85EBCA6Bu);
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return float(x & 0xFFFFFFu) / 16777215.0;
+}
+
+vec3 get_body_pos(uint i, float t_s) {
+    vec3 b_pos = bodies[i].pos_mu.xyz;
+    float orb_r = bodies[i].orb.y;
+    float orb_w = bodies[i].orb.z;
+    float orb_p = bodies[i].orb.w;
+    if (orb_r > 0.0 && orb_w != 0.0) {
+        float ang = orb_p + orb_w * t_s;
+        b_pos = vec3(orb_r * cos(ang), orb_r * sin(ang), 0.0);
+    }
+    return b_pos;
+}
+
+bool los_blocked_by_asteroid(vec3 p0, vec3 p1, float t_s) {
+    vec3 seg = p1 - p0;
+    float len2 = dot(seg, seg);
+    if (len2 < 1e-4) return false;
+    uint nb = min(pc.body_count, 8u);
+    for (uint i = 0u; i < nb; ++i) {
+        vec3 c = get_body_pos(i, t_s);
+        float r = bodies[i].orb.x;
+        float t = clamp(dot(c - p0, seg) / len2, 0.0, 1.0);
+        vec3 closest = p0 + seg * t;
+        if (length(closest - c) < r) return true;
+    }
+    return false;
+}
+
+void spawn_match(uint id, uint match_pair, uint opp_idx) {
+    uint is_red = id & 1u;
+    uint scenario = uint(floor(hash_u01(pc.iter_seed, match_pair, 1u) * 6.0)) % 6u;
+    float yaw = hash_u01(pc.iter_seed, match_pair, 2u) * 6.2831853;
+    float cz = cos(yaw), sz = sin(yaw);
+    vec3 rad_dir = vec3(cz, sz, 0.0);
+    vec3 tan_dir = vec3(-sz, cz, 0.0);
+
+    float sep = 55.0 + hash_u01(pc.iter_seed, match_pair, 3u) * 95.0;
+    float spd = 14.0 + hash_u01(pc.iter_seed, match_pair, 4u) * 20.0;
+    float dz  = (hash_u01(pc.iter_seed, match_pair, 5u) - 0.5) * 70.0;
+    vec3 center_off = vec3(
+        (hash_u01(pc.iter_seed, match_pair, 6u) - 0.5) * 60.0,
+        (hash_u01(pc.iter_seed, match_pair, 7u) - 0.5) * 60.0,
+        (hash_u01(pc.iter_seed, match_pair, 8u) - 0.5) * 35.0
+    );
+
+    vec3 pos_b, vel_b, pos_r, vel_r;
+    if (scenario == 0u) {
+        // High-speed oblique pass around binary asteroids
+        pos_b = rad_dir * (sep * 0.75) + vec3(0.0, 0.0, dz * 0.5) + center_off * 0.4;
+        pos_r = -rad_dir * (sep * 0.75) - vec3(0.0, 0.0, dz * 0.5) + center_off * 0.4;
+        vel_b = tan_dir * spd - rad_dir * (spd * 0.45);
+        vel_r = -tan_dir * spd + rad_dir * (spd * 0.45);
+    } else if (scenario == 1u) {
+        // Blue offensive pursuit at varied range & speed
+        pos_r = rad_dir * 95.0 + vec3(0.0, 0.0, dz * 0.5);
+        pos_b = pos_r - tan_dir * (sep * 0.65) + rad_dir * 18.0;
+        vel_r = tan_dir * spd;
+        vel_b = tan_dir * (spd + 4.0);
+    } else if (scenario == 2u) {
+        // Red offensive pursuit (Blue defensive break & reversal!)
+        pos_b = rad_dir * 95.0 + vec3(0.0, 0.0, -dz * 0.5);
+        pos_r = pos_b - tan_dir * (sep * 0.65) + rad_dir * 18.0;
+        vel_b = tan_dir * spd;
+        vel_r = tan_dir * (spd + 4.0);
+    } else if (scenario == 3u) {
+        // Vertical gravity-well ambush
+        pos_b = rad_dir * 88.0 + vec3(0.0, 0.0, 48.0);
+        pos_r = rad_dir * 88.0 + vec3(0.0, 0.0, -48.0);
+        vel_b = tan_dir * spd + vec3(0.0, 0.0, -12.0);
+        vel_r = tan_dir * spd + vec3(0.0, 0.0, 12.0);
+    } else if (scenario == 4u) {
+        // Close-range knife-fight crossing (perpendicular velocity vectors!)
+        pos_b = rad_dir * 75.0 - tan_dir * 45.0 + vec3(0.0, 0.0, dz * 0.4);
+        pos_r = rad_dir * 75.0 + tan_dir * 45.0 - vec3(0.0, 0.0, dz * 0.4);
+        vel_b = rad_dir * (spd * 0.6) + tan_dir * (spd * 0.8);
+        vel_r = -rad_dir * (spd * 0.6) - tan_dir * (spd * 0.8);
+    } else {
+        // Asteroid-occluded ambush (opposite sides of an asteroid!)
+        pos_b = vec3(-55.0, 0.0, 0.0) + rad_dir * 42.0 + vec3(0.0, 0.0, 18.0);
+        pos_r = vec3(-55.0, 0.0, 0.0) - rad_dir * 42.0 - vec3(0.0, 0.0, 18.0);
+        vel_b = tan_dir * spd;
+        vel_r = -tan_dir * spd;
+    }
+
+    vec3 my_p = (is_red == 0u) ? pos_b : pos_r;
+    vec3 my_v = (is_red == 0u) ? vel_b : vel_r;
+    vec3 en_p = (is_red == 0u) ? pos_r : pos_b;
+
+    // Random off-boresight heading perturbation (up to +-1.2 rad) so ships don't just joust!
+    vec4 base_q = q_look_x(en_p - my_p);
+    vec3 rax = normalize(vec3(
+        hash_u01(pc.iter_seed, match_pair, 10u + is_red * 4u) - 0.5,
+        hash_u01(pc.iter_seed, match_pair, 11u + is_red * 4u) - 0.5,
+        hash_u01(pc.iter_seed, match_pair, 12u + is_red * 4u) - 0.5
+    ) + vec3(1e-4));
+    float rang = (hash_u01(pc.iter_seed, match_pair, 13u + is_red * 4u) - 0.5) * 2.4;
+    vec4 qj = q_from_axis_angle(rax, rang);
+    vec4 final_q = q_norm(vec4(
+        qj.w * base_q.xyz + base_q.w * qj.xyz + cross(qj.xyz, base_q.xyz),
+        qj.w * base_q.w - dot(qj.xyz, base_q.xyz)
+    ));
+
+    vec3 init_omega = vec3(
+        (hash_u01(pc.iter_seed, match_pair, 20u + is_red * 3u) - 0.5) * 0.9,
+        (hash_u01(pc.iter_seed, match_pair, 21u + is_red * 3u) - 0.5) * 0.9,
+        (hash_u01(pc.iter_seed, match_pair, 22u + is_red * 3u) - 0.5) * 0.9
+    );
+    float init_fuel = 45.0 + hash_u01(pc.iter_seed, match_pair, 28u + is_red) * 35.0;
+
+    GpuShipState s;
+    s.pos_fuel = vec4(my_p, init_fuel);
+    s.vel_thr  = vec4(my_v, 0.25);
+    s.quat     = final_q;
+    s.omega_therm   = vec4(init_omega, 0.0);
+    s.wheel_h_score = vec4(0.0);
+    s.gimbal_pad    = vec4(0.0);
+    s.flags = uvec4(0u, 99u, 0u, 0u); // 99 disables gate scoring
+    s.meta  = uvec4(id, match_pair, 0u, 0u);
+    ships[id] = s;
+
+    GpuCombatState cs;
+    cs.stats = vec4(100.0, 0.0, length(en_p - my_p), 0.0);
+    cs.flags = uvec4(0u, 0u, opp_idx, 0u);
+    combat[id] = cs;
+    fitness[id] = 0.0;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+
+    if (pc.mode == 5u) {
+        if (id < 64u && (2u * id) < pc.env_count && pc.sample_idx < 24u) {
+            ghost_pts[id * 24u + pc.sample_idx] = vec4(ships[2u * id].pos_fuel.xyz, fitness[2u * id]);
+        }
+        return;
+    }
+    if (pc.mode == 2u) {
+        if (id < 2u) {
+            snap_ships[id]  = ships[id];
+            snap_combat[id] = combat[id];
+        }
+        return;
+    }
+    if (pc.mode == 4u) {
+        if (id < 2u) {
+            ships[id]  = snap_ships[id];
+            combat[id] = snap_combat[id];
+        }
+        return;
+    }
+    if (pc.mode == 6u) {
+        if (id < 2u) {
+            spawn_match(id, 0u, pc.sample_idx);
+        }
+        return;
+    }
+
+    if (id >= pc.env_count) return;
+
+    if (pc.mode == 1u) {
+        uint match_id = id >> 1u;
+        uint match_pair = match_id >> 1u;
+        uint opp = OPP_SCRIPTED_ACE;
+        if (pc.pool_size > 0u) {
+            float u_opp = hash_u01(pc.iter_seed, match_pair, 77u);
+            if (u_opp < 0.25) {
+                opp = OPP_SCRIPTED_ACE;
+            } else if (u_opp < 0.70) {
+                opp = pc.pool_size - 1u; // Latest league champion
+            } else {
+                opp = uint(floor(hash_u01(pc.iter_seed, match_pair, 78u) * float(pc.pool_size))) % pc.pool_size;
+            }
+        }
+        spawn_match(id, match_pair, opp);
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        uint is_red = id & 1u;
+        ships[id] = snap_ships[is_red];
+        ships[id].meta.x = id;
+        combat[id] = snap_combat[is_red];
+        fitness[id] = 0.0;
+        return;
+    }
+
+    // Mode 0: Policy Eval + Lock-Free Combat Mechanics + Accumulated Return
+    uint match_id = id >> 1u;
+    uint is_red   = id & 1u;
+    uint enemy_id = (match_id << 1u) | (1u - is_red);
+
+    GpuShipState   me    = ships[id];
+    GpuShipState   enemy = ships[enemy_id];
+    GpuCombatState c_me  = combat[id];
+    GpuCombatState c_en  = combat[enemy_id];
+
+    // Early-exit finished matches (saves full MLP evaluation!)
+    if (c_me.flags.w != 0u) return;
+
+    vec3 rel_pos = enemy.pos_fuel.xyz - me.pos_fuel.xyz;
+    float dist   = length(rel_pos);
+    vec3 dir_en  = rel_pos / max(dist, 1e-4);
+    vec3 rel_vel = enemy.vel_thr.xyz - me.vel_thr.xyz;
+    float closing = -dot(rel_vel, dir_en);
+
+    // Lead-intercept direction (0.45s lookahead scaled by range)
+    float t_lead = clamp(dist / 160.0, 0.05, 0.75);
+    vec3 lead_vec = rel_pos + rel_vel * t_lead;
+    vec3 lead_dir = normalize(lead_vec + vec3(1e-4));
+
+    vec3 rel_pos_b  = q_rot_inv(me.quat, rel_pos) / 100.0;
+    vec3 rel_vel_b  = q_rot_inv(me.quat, rel_vel) / 40.0;
+    vec3 lead_dir_b = q_rot_inv(me.quat, lead_dir);
+    vec3 en_nose    = q_rot(enemy.quat, vec3(1.0, 0.0, 0.0));
+    vec3 en_nose_b  = q_rot_inv(me.quat, en_nose);
+
+    vec3 a_grav = vec3(0.0);
+    float min_clear = 999.0;
+    vec3 nearest_r = vec3(100.0, 0.0, 0.0);
+    for (uint i = 0u; i < min(pc.body_count, 8u); ++i) {
+        vec3 b_pos = get_body_pos(i, pc.sim_time_s);
+        vec3 r = me.pos_fuel.xyz - b_pos;
+        float clear = length(r) - bodies[i].orb.x - 2.2;
+        if (clear < min_clear) {
+            min_clear = clear;
+            nearest_r = -r;
+        }
+        float eps = bodies[i].orb.x * 0.25 + 1.0;
+        float r2s = dot(r, r) + eps * eps;
+        a_grav += r * (-bodies[i].pos_mu.w / (r2s * sqrt(r2s)));
+    }
+    vec3 grav_b = q_rot_inv(me.quat, a_grav) / 20.0;
+    vec3 haz_b  = q_rot_inv(me.quat, nearest_r) / 60.0;
+
+    vec3 my_nose   = q_rot(me.quat, vec3(1.0, 0.0, 0.0));
+    float my_align = dot(my_nose, dir_en);
+    float en_align = dot(en_nose, -dir_en);
+
+    GpuSpaceCmd cmd;
+    bool want_fire = false;
+
+    if (is_red == 1u && c_me.flags.z == OPP_SCRIPTED_ACE) {
+        // Built-in Scripted Ace Fighter: lead-pursuit + asteroid avoidance + thermal discipline
+        vec3 desired_dir = lead_dir;
+        if (min_clear < 18.0) {
+            vec3 away = normalize(-nearest_r + vec3(1e-4));
+            desired_dir = normalize(mix(desired_dir, away, clamp((18.0 - min_clear) / 14.0, 0.0, 0.9)));
+        }
+        vec3 d_body = q_rot_inv(me.quat, desired_dir);
+        float yaw_err   = clamp(d_body.y, -1.0, 1.0);
+        float pitch_err = clamp(-d_body.z, -1.0, 1.0);
+        vec3 w = me.omega_therm.xyz;
+
+        float ty = clamp(pitch_err * 30.0 - w.y * 14.0, -25.0, 25.0);
+        float tz = clamp(yaw_err   * 30.0 - w.z * 14.0, -25.0, 25.0);
+        float tx = clamp(-w.x * 12.0, -25.0, 25.0);
+
+        float thr = (dist > 65.0 && d_body.x > 0.35) ? 0.85 : ((dist > 35.0 && d_body.x > 0.2) ? 0.45 : 0.10);
+        if (min_clear < 16.0 && d_body.x > 0.0) thr = 0.95;
+
+        cmd.main_gimbal  = vec4(thr, clamp(pitch_err * 0.2, -0.21, 0.21), clamp(-yaw_err * 0.2, -0.21, 0.21), 0.0);
+        cmd.wheel_torque = vec4(-tx, -ty, -tz, 0.0);
+        uint rcs = 0u;
+        if (tz >  8.0) rcs |= (1u << 0u);
+        if (tz < -8.0) rcs |= (1u << 1u);
+        if (ty >  8.0) rcs |= (1u << 2u);
+        if (ty < -8.0) rcs |= (1u << 3u);
+        cmd.rcs_bits_pad = uvec4(rcs, 0u, 0u, 0u);
+        want_fire = (my_align > 0.960 && dist < 145.0 && c_me.flags.x == 0u);
+    } else {
+        float obs[32];
+        obs[0]  = clamp(rel_pos_b.x, -2.0, 2.0);
+        obs[1]  = clamp(rel_pos_b.y, -2.0, 2.0);
+        obs[2]  = clamp(rel_pos_b.z, -2.0, 2.0);
+        obs[3]  = clamp(rel_vel_b.x, -2.0, 2.0);
+        obs[4]  = clamp(rel_vel_b.y, -2.0, 2.0);
+        obs[5]  = clamp(rel_vel_b.z, -2.0, 2.0);
+        obs[6]  = lead_dir_b.x;
+        obs[7]  = lead_dir_b.y;
+        obs[8]  = lead_dir_b.z;
+        obs[9]  = en_nose_b.x;
+        obs[10] = en_nose_b.y;
+        obs[11] = en_nose_b.z;
+        obs[12] = clamp(grav_b.x, -2.0, 2.0);
+        obs[13] = clamp(grav_b.y, -2.0, 2.0);
+        obs[14] = clamp(grav_b.z, -2.0, 2.0);
+        obs[15] = clamp(haz_b.x, -2.0, 2.0);
+        obs[16] = clamp(haz_b.y, -2.0, 2.0);
+        obs[17] = clamp(haz_b.z, -2.0, 2.0);
+        obs[18] = clamp((min_clear - 10.0) / 40.0, -1.0, 1.0);
+        obs[19] = clamp(me.omega_therm.x / 3.0, -2.0, 2.0);
+        obs[20] = clamp(me.omega_therm.y / 3.0, -2.0, 2.0);
+        obs[21] = clamp(me.omega_therm.z / 3.0, -2.0, 2.0);
+        obs[22] = me.wheel_h_score.x / 18.0;
+        obs[23] = me.wheel_h_score.y / 18.0;
+        obs[24] = me.wheel_h_score.z / 18.0;
+        obs[25] = my_align;
+        obs[26] = en_align;
+        obs[27] = clamp(dist / 120.0, 0.0, 2.5);
+        obs[28] = clamp(closing / 40.0, -2.0, 2.0);
+        obs[29] = c_me.stats.x / 100.0;
+        obs[30] = c_en.stats.x / 100.0;
+        obs[31] = (c_me.flags.x != 0u) ? -c_me.stats.y : c_me.stats.y;
+
+        uint slot = (is_red == 0u) ? 0u : (1u + min(c_me.flags.z, 15u));
+        uint w_off = slot * W_STRIDE;
+        uint es_pair = match_id >> 1u;
+        float sign_es = ((match_id & 1u) == 0u) ? 1.0 : -1.0;
+        float sig = (is_red == 0u) ? pc.explore_sigma : 0.0;
+
+        uint h1_p[32];
+        for (uint hp = 0u; hp < 32u; ++hp) {
+            float pair_val[2];
+            for (uint k = 0u; k < 2u; ++k) {
+                uint h = hp * 2u + k;
+                uint bidx = OFF_B1 + h;
+                float acc = weights[w_off + bidx];
+                if (sig > 0.0) acc += sign_es * sig * philox_gauss(pc.iter_seed, es_pair, bidx);
+                uint row = OFF_W1 + h * OBS_DIM;
+                for (uint i = 0u; i < OBS_DIM; ++i) {
+                    uint widx = row + i;
+                    float w = weights[w_off + widx];
+                    if (sig > 0.0) w += sign_es * sig * philox_gauss(pc.iter_seed, es_pair, widx);
+                    acc += w * obs[i];
+                }
+                pair_val[k] = tanh(acc);
+            }
+            h1_p[hp] = packHalf2x16(vec2(pair_val[0], pair_val[1]));
+        }
+
+        float act[9];
+        for (uint a = 0u; a < ACT_DIM; ++a) {
+            uint bidx = OFF_B3 + a;
+            float b = weights[w_off + bidx];
+            if (sig > 0.0) b += sign_es * sig * philox_gauss(pc.iter_seed, es_pair, bidx);
+            act[a] = b;
+        }
+
+        for (uint h = 0u; h < HID2_DIM; ++h) {
+            uint bidx = OFF_B2 + h;
+            float acc = weights[w_off + bidx];
+            if (sig > 0.0) acc += sign_es * sig * philox_gauss(pc.iter_seed, es_pair, bidx);
+            uint row = OFF_W2 + h * HID1_DIM;
+            for (uint hp = 0u; hp < 32u; ++hp) {
+                vec2 hv = unpackHalf2x16(h1_p[hp]);
+                uint widx0 = row + hp * 2u;
+                uint widx1 = widx0 + 1u;
+                float w0 = weights[w_off + widx0];
+                float w1 = weights[w_off + widx1];
+                if (sig > 0.0) {
+                    w0 += sign_es * sig * philox_gauss(pc.iter_seed, es_pair, widx0);
+                    w1 += sign_es * sig * philox_gauss(pc.iter_seed, es_pair, widx1);
+                }
+                acc += w0 * hv.x + w1 * hv.y;
+            }
+            float h2_val = tanh(acc);
+            for (uint a = 0u; a < ACT_DIM; ++a) {
+                uint widx = OFF_W3 + a * HID2_DIM + h;
+                float w = weights[w_off + widx];
+                if (sig > 0.0) w += sign_es * sig * philox_gauss(pc.iter_seed, es_pair, widx);
+                act[a] += w * h2_val;
+            }
+        }
+        for (uint a = 0u; a < ACT_DIM; ++a) {
+            act[a] = tanh(act[a]);
+        }
+
+        cmd.main_gimbal  = vec4(0.5 * (act[0] + 1.0), act[1] * 0.21, act[2] * 0.21, 0.0);
+        cmd.wheel_torque = vec4(act[3] * 25.0, act[4] * 25.0, act[5] * 25.0, 0.0);
+        uint rcs = 0u;
+        if (act[5] >  0.38) rcs |= (1u << 0u);
+        if (act[5] < -0.38) rcs |= (1u << 1u);
+        if (act[4] >  0.38) rcs |= (1u << 2u);
+        if (act[4] < -0.38) rcs |= (1u << 3u);
+        if (act[3] >  0.45) rcs |= (1u << 4u);
+        if (act[3] < -0.45) rcs |= (1u << 5u);
+        if (act[6] >  0.42) rcs |= (1u << 8u);  // Lateral strafe Y
+        if (act[6] < -0.42) rcs |= (1u << 9u);
+        if (act[7] >  0.42) rcs |= (1u << 10u); // Vertical strafe Z
+        if (act[7] < -0.42) rcs |= (1u << 11u);
+        cmd.rcs_bits_pad = uvec4(rcs, 0u, 0u, 0u);
+        want_fire = (act[8] > -0.15) && (c_me.flags.x == 0u);
+    }
+
+    cmds[id] = cmd;
+
+    // ---- Lock-Free Combat State Update (dt_step = 0.02s) ----
+    const float dt_step = 0.02;
+    bool me_alive = (c_me.stats.x > 0.0) && (me.flags.w == 0u);
+    bool en_alive = (c_en.stats.x > 0.0) && (enemy.flags.w == 0u);
+    bool los_clear = !los_blocked_by_asteroid(me.pos_fuel.xyz, enemy.pos_fuel.xyz, pc.sim_time_s);
+
+    bool i_fire = me_alive && en_alive && want_fire && (c_me.flags.x == 0u);
+    float heat = c_me.stats.y;
+    uint ovh = c_me.flags.x;
+    if (i_fire) {
+        heat += 0.34 * dt_step;
+        if (heat >= 1.0) { heat = 1.0; ovh = 1u; }
+    } else {
+        heat = max(heat - 0.22 * dt_step, 0.0);
+        if (ovh != 0u && heat < 0.50) ovh = 0u;
+    }
+
+    bool i_hit_en = i_fire && (my_align > 0.962) && (dist < 145.0) && los_clear;
+    bool en_hit_me = en_alive && me_alive && (c_en.flags.y != 0u) && (en_align > 0.962) && (dist < 145.0) && los_clear;
+
+    float dmg_dealt = i_hit_en ? (44.0 * dt_step) : 0.0;
+    float dmg_taken = en_hit_me ? (44.0 * dt_step) : 0.0;
+    float new_hp = max(c_me.stats.x - dmg_taken, 0.0);
+
+    // Zero-sum + tactical orbital shaping reward
+    float rew = 0.0;
+    if (me_alive && en_alive) {
+        rew += dmg_dealt * 4.0 - dmg_taken * 4.0;
+        rew += my_align * 0.40;
+        if (my_align > 0.90 && en_align < 0.0) rew += 0.35; // Tail-chase dominance!
+        if (en_align > 0.88 && dist < 145.0)   rew -= 0.45 * (en_align - 0.88) * 8.0; // Evade lock!
+        if (dist > 130.0) rew += clamp(c_me.stats.z - dist, -4.0, 4.0) * 0.35; // Stay engaged
+        if (dist < 22.0)  rew -= 0.3; // Avoid ramming
+        if (min_clear < 9.0) rew -= 1.8 * clamp((9.0 - min_clear) / 9.0, 0.0, 1.0);
+        if (length(me.pos_fuel.xyz) > 220.0) rew -= 1.2;
+        rew -= 0.025 * dot(me.omega_therm.xyz, me.omega_therm.xyz);
+        if (ovh != 0u) rew -= 0.15;
+    }
+
+    bool me_dead_now = (new_hp <= 0.0) || (me.flags.w != 0u);
+    bool en_dead_now = (c_en.stats.x <= 0.0) || (enemy.flags.w != 0u);
+    if (c_me.flags.w == 0u && (me_dead_now || en_dead_now)) {
+        if (en_dead_now && !me_dead_now) rew += 220.0;
+        else if (me_dead_now && !en_dead_now) rew -= 220.0;
+        else rew -= 60.0; // Mutual crash/kill
+        c_me.flags.w = 1u;
+    }
+
+    c_me.stats = vec4(new_hp, heat, dist, c_me.stats.w + dmg_dealt);
+    c_me.flags.x = ovh;
+    c_me.flags.y = i_fire ? 1u : 0u;
+    combat[id] = c_me;
+    fitness[id] += rew;
+}

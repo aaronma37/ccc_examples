@@ -1,0 +1,62 @@
+// Layer 2 Contract: Generic Algorithm- & Environment-Agnostic RL Training Dashboard
+contract RlTrainViz @ v1 {
+    opaque RlTrainVizHandle;
+
+    // Metadata describing the active RL run (algorithm, env, named custom metrics, checkpoint paths)
+    data TrainRunMeta {
+        stamp: TimestampNs;
+        run_name: u8[48];
+        algo_name: u8[32];
+        env_name: u8[32];
+        metric0_name: u8[24];
+        metric1_name: u8[24];
+        metric2_name: u8[24];
+        metric3_name: u8[24];
+        best_ckpt_path: u8[128];
+        eval_launch_cmd: u8[128];
+    }
+
+    // Per-iteration / per-update training telemetry (works for PPO, GRPO, ES, SAC, League, etc.)
+    data TrainStepFrame {
+        stamp: TimestampNs;
+        iter: u32;
+        env_count: u32;
+        horizon_steps: u32;
+        mean_return: f32;
+        best_return: f32;
+        p10_return: f32;
+        p50_return: f32;
+        p90_return: f32;
+        metrics: f32[4];          // Values corresponding to metric0_name..metric3_name
+        iter_ms: f32;
+        env_steps_per_sec: f32;
+        total_env_steps_m: f32;
+        event_flag: u8;           // 0 = none, 1 = new best checkpoint, 2 = stage/league milestone
+        heatmap_count: u32;       // Up to 2048 parallel env/match cells
+        heatmap: u8[2048];        // Quantized 0..255 return intensity
+    }
+
+    // Deterministic evaluation rollout of the latest best trained model (generic 3D trajectory replay)
+    data EvalRunFrame {
+        stamp: TimestampNs;
+        iter: u32;
+        total_return: f32;
+        primary_stat: f32;        // e.g. gates cleared, kills, success score
+        duration_s: f32;
+        success: u8;
+        summary: u8[64];
+        traj_count: u32;          // Up to 96 sampled 3D points of hero/agent trajectory
+        traj_pts: Vec3f[96];
+        opp_count: u32;           // Optional 2nd agent / target / opponent trajectory
+        opp_pts: Vec3f[96];
+        landmark_count: u32;      // Optional static/arena landmarks (goals, gates, obstacles)
+        landmark_pts: Vec3f[16];
+        landmark_radii: f32[16];
+    }
+
+    interface IRlTrainVizSink {
+        fn on_run_meta(self: RlTrainVizHandle, meta: TrainRunMeta) -> bool;
+        fn on_train_step(self: RlTrainVizHandle, step: TrainStepFrame) -> bool;
+        fn on_eval_run(self: RlTrainVizHandle, eval_run: EvalRunFrame) -> bool;
+    }
+}

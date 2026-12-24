@@ -1,0 +1,15 @@
+// Layer 2 Contract: Interactive Control & Bullet-Time Branching Events
+contract SpaceCtrl @ v1 {
+    opaque SpaceCtrlHandle;
+
+    data SpaceCtrlCmd {
+        stamp: TimestampNs;
+        kind: u32;      // 0=noop, 1=bullet_time_branch, 2=rewind_sec, 3=inject_rcs_fault, 4=reset, 5=toggle_safety, 6=toggle_train
+        arg_u32: u32;   // e.g. fault mask or rewind ticks
+        arg_f32: f32;
+    }
+
+    interface ISpaceCtrlSink {
+        fn on_ctrl(self: SpaceCtrlHandle, cmd: SpaceCtrlCmd) -> bool;
+    }
+}

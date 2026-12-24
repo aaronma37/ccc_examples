@@ -1,0 +1,62 @@
+// Layer 2 Contract: Same-Thread GPU Space World API (space_sim_vk <-> space_rl_vk / orchestrator)
+contract SpaceWorldApi @ v1 {
+    opaque SpaceWorldHandle;
+
+    data SpaceGpuBuffers {
+        ships_ssbo: u64;
+        bodies_ssbo: u64;
+        gates_ssbo: u64;
+        cmds_ssbo: u64;
+        snap_ssbo: u64;
+        env_count: u32;
+        body_count: u32;
+        gate_count: u32;
+    }
+
+    data SpaceWorldMetrics {
+        stamp: TimestampNs;
+        step_idx: u32;
+        sim_time_s: f32;
+        env_count: u32;
+        hero_gates_cleared: u32;
+        hero_score: f32;
+        hero_fuel_kg: f32;
+        hero_crashed: u8;
+        gpu_step_ms: f32;
+    }
+
+    data SpaceHeroTelemetry {
+        stamp: TimestampNs;
+        step_idx: u32;
+        sim_time_s: f32;
+        env_count: u32;
+        pos: Vec3f;
+        vel: Vec3f;
+        quat: Quatf;
+        omega: Vec3f;
+        wheel_h: Vec3f;
+        gimbal: f32[2];
+        throttle_act: f32;
+        fuel_kg: f32;
+        rcs_bits: u16;
+        rcs_fault_mask: u32;
+        next_gate_idx: u32;
+        gates_cleared: u32;
+        score: f32;
+        crashed: u8;
+        gpu_step_ms: f32;
+    }
+
+    interface ISpaceWorld {
+        fn get_gpu_buffers(self: SpaceWorldHandle, out_bufs: []SpaceGpuBuffers) -> bool;
+        fn step_batch(self: SpaceWorldHandle, dt_s: f32, substeps: u32) -> bool;
+        fn snapshot_hero_vram(self: SpaceWorldHandle) -> bool;
+        fn restore_hero_vram(self: SpaceWorldHandle) -> bool;
+        fn fork_all_from_snapshot(self: SpaceWorldHandle) -> bool;
+        fn reset_world(self: SpaceWorldHandle) -> bool;
+        fn inject_hero_rcs_fault(self: SpaceWorldHandle, fault_mask: u32) -> bool;
+        fn set_hero_cmd(self: SpaceWorldHandle, throttle: f32, gx: f32, gy: f32, wx: f32, wy: f32, wz: f32, rcs_bits: u16) -> bool;
+        fn get_metrics(self: SpaceWorldHandle, out_metrics: []SpaceWorldMetrics) -> bool;
+        fn get_hero_telemetry(self: SpaceWorldHandle, out_telem: []SpaceHeroTelemetry) -> bool;
+    }
+}

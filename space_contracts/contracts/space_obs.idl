@@ -1,0 +1,56 @@
+// Layer 2 Contract: Spacecraft State & Multi-Body Gravity Observation Stream
+contract SpaceObsStream @ v1 {
+    opaque SpaceObsHandle;
+
+    data SpaceShipState {
+        pos: Vec3f;
+        vel: Vec3f;
+        quat: Quatf;
+        omega: Vec3f;
+        wheel_h: Vec3f;         // 3-axis reaction wheel angular momentum (N*m*s)
+        gimbal: f32[2];         // Current main engine gimbal pitch/yaw (rad)
+        throttle_act: f32;      // Actual spooled main engine throttle [0, 1]
+        fuel_kg: f32;           // Remaining propellant mass (kg)
+        rcs_fault_mask: u32;    // Bitmask of failed/stuck-off RCS nozzles (12 bits)
+        thermal: f32;           // Normalized thermal load [0, 1]
+        next_gate_idx: u32;     // Current target gate index
+        gates_cleared: u32;
+        score: f32;
+        crashed: u8;
+    }
+
+    data GravityBody {
+        pos: Vec3f;
+        vel: Vec3f;
+        mu: f32;                // Standard gravitational parameter GM (m^3/s^2)
+        j2: f32;                // Oblateness perturbation coefficient
+        radius: f32;            // Collision radius (m)
+        orbit_radius: f32;      // Circular orbit radius around barycenter (m)
+        orbit_omega: f32;       // Orbital angular velocity (rad/s)
+        orbit_phase0: f32;      // Initial orbital phase (rad)
+    }
+
+    data RingGate {
+        pos: Vec3f;
+        quat: Quatf;            // Ring orientation (local +Z is ring normal)
+        radius: f32;            // Inner clear radius (m)
+        req_bank_rad: f32;      // Required roll/bank angle for slot gates
+        gate_flags: u32;        // bit 0: bank-aligned, bit 1: retro-flip, bit 2: moving
+        orbit_radius: f32;
+        orbit_omega: f32;
+        orbit_phase0: f32;
+    }
+
+    data SpaceObsFrame {
+        stamp: TimestampNs;
+        step_idx: u32;
+        sim_time_s: f32;
+        ship: SpaceShipState;
+        local_grav: Vec3f;
+        next_gate: RingGate;
+    }
+
+    interface ISpaceObsSink {
+        fn on_obs(self: SpaceObsHandle, obs: SpaceObsFrame) -> bool;
+    }
+}

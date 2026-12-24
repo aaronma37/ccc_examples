@@ -1,0 +1,18 @@
+// Layer 2 Contract: Spacecraft Actuator Command Stream
+contract SpaceCmdStream @ v1 {
+    opaque SpaceCmdHandle;
+
+    data SpaceCmd {
+        stamp: TimestampNs;
+        seq: u32;
+        main_throttle: f32;     // Commanded main engine throttle [0, 1]
+        gimbal_des: f32[2];     // Commanded gimbal pitch/yaw (rad, +-0.21 rad)
+        wheel_torque: Vec3f;    // Commanded 3-axis reaction wheel torque (N*m)
+        rcs_bits: u16;          // 12-bit quantized RCS nozzle firing mask
+        safety_override: u8;    // Set by CPU RT safety shield if active
+    }
+
+    interface ISpaceCmdSink {
+        fn on_cmd(self: SpaceCmdHandle, cmd: SpaceCmd) -> bool;
+    }
+}

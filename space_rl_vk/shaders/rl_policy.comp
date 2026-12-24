@@ -1,0 +1,455 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuShipState {
+    vec4  pos_fuel;      // xyz = pos, w = fuel_kg
+    vec4  vel_thr;       // xyz = vel, w = throttle_act
+    vec4  quat;          // xyzw
+    vec4  omega_therm;   // xyz = omega, w = thermal
+    vec4  wheel_h_score; // xyz = wheel_h, w = score
+    vec4  gimbal_pad;    // x = gimbal[0], y = gimbal[1]
+    uvec4 flags;         // x = rcs_fault_mask, y = next_gate_idx, z = gates_cleared, w = crashed
+    uvec4 meta;
+};
+
+struct GpuGravityBody {
+    vec4 pos_mu;
+    vec4 vel_j2;
+    vec4 orb;
+};
+
+struct GpuRingGate {
+    vec4  pos_r;
+    vec4  quat;
+    vec4  orb;
+    uvec4 flags_pad;
+};
+
+struct GpuSpaceCmd {
+    vec4  main_gimbal;   // x = main_throttle, y = gimbal_des[0], z = gimbal_des[1]
+    vec4  wheel_torque;  // xyz = wheel_torque
+    uvec4 rcs_bits_pad;  // x = rcs_bits
+};
+
+// Aux tracking per env: x = prev_dist, y = prev_gates, z = prev_score, w = crash_accounted
+layout(std430, binding = 0) buffer ShipsBuf   { GpuShipState   ships[];   };
+layout(std430, binding = 1) readonly buffer BodiesBuf  { GpuGravityBody bodies[];  };
+layout(std430, binding = 2) readonly buffer GatesBuf   { GpuRingGate    gates[];   };
+layout(std430, binding = 3) writeonly buffer CmdsBuf   { GpuSpaceCmd    cmds[];    };
+layout(std430, binding = 4) readonly buffer WeightsBuf { float          weights[]; }; // 6857 floats
+layout(std430, binding = 5) buffer FitnessBuf { float          fitness[]; };
+layout(std430, binding = 6) buffer AuxBuf     { vec4           aux[];     };
+layout(std430, binding = 7) writeonly buffer GhostsBuf { vec4  ghost_pts[]; }; // 64 * 24 vec4 (pos.xyz, fitness)
+
+layout(push_constant) uniform PushConst {
+    uint  env_count;
+    uint  body_count;
+    uint  gate_count;
+    uint  iter_seed;
+    float sim_time_s;
+    float explore_sigma;
+    uint  mode;       // 0=eval+accum, 1=init_curriculum_ep, 2=hero_only, 3=record_ghost_pt, 4=reset_accum_from_current
+    uint  sample_idx; // for mode 3 (0..23)
+} pc;
+
+// 2-hidden-layer MLP: 32 -> 64 -> 64 -> 9 = 6857 weights
+const uint OBS_DIM  = 32u;
+const uint HID1_DIM = 64u;
+const uint HID2_DIM = 64u;
+const uint ACT_DIM  = 9u;
+
+const uint OFF_W1 = 0u;     // 32*64 = 2048
+const uint OFF_B1 = 2048u;  // 64
+const uint OFF_W2 = 2112u;  // 64*64 = 4096
+const uint OFF_B2 = 6208u;  // 64
+const uint OFF_W3 = 6272u;  // 64*9  = 576
+const uint OFF_B3 = 6848u;  // 9
+// Total = 6857
+
+vec3 q_rot(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 q_rot_inv(vec4 q, vec3 v) {
+    return q_rot(vec4(-q.xyz, q.w), v);
+}
+
+vec4 q_norm(vec4 q) {
+    float n = length(q);
+    return (n < 1e-8) ? vec4(0.0, 0.0, 0.0, 1.0) : (q / n);
+}
+
+vec4 q_from_axis_angle(vec3 ax, float rad) {
+    float n = length(ax);
+    if (n < 1e-6) return vec4(0.0, 0.0, 0.0, 1.0);
+    float h = 0.5 * rad;
+    return vec4((ax / n) * sin(h), cos(h));
+}
+
+float philox_gauss(uint seed, uint pair_id, uint w_idx) {
+    uint x = seed ^ (pair_id * 0x9E3779B9u) ^ (w_idx * 0x85EBCA6Bu);
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    float u1 = float(x & 0xFFFFu) / 65535.0;
+    float u2 = float((x >> 16u) & 0xFFFFu) / 65535.0;
+    return (u1 + u2 - 1.0) * 2.4494897;
+}
+
+float hash_u01(uint seed, uint a, uint b) {
+    uint x = seed ^ (a * 0x9E3779B9u) ^ (b * 0x85EBCA6Bu);
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return float(x & 0xFFFFFFu) / 16777215.0;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+
+    // Mode 3: Record 64 ghost trajectory points in VRAM (zero per-step PCIe download!)
+    if (pc.mode == 3u) {
+        if (id < 64u && id < pc.env_count && pc.sample_idx < 24u) {
+            ghost_pts[id * 24u + pc.sample_idx] = vec4(ships[id].pos_fuel.xyz, fitness[id]);
+        }
+        return;
+    }
+
+    if (pc.mode == 2u && id != 0u) return;
+    if (id >= pc.env_count) return;
+
+    // Mode 4: Reset fitness & aux from current ships[] (used right after fork_all_from_snapshot)
+    if (pc.mode == 4u) {
+        GpuShipState s = ships[id];
+        uint gidx = s.flags.y % max(pc.gate_count, 1u);
+        float d = length(gates[gidx].pos_r.xyz - s.pos_fuel.xyz);
+        fitness[id] = 0.0;
+        aux[id] = vec4(d, float(s.flags.z), s.wheel_h_score.w, float(s.flags.w));
+        return;
+    }
+
+    // Mode 1: Domain-randomized curriculum episode init with Common Random Numbers per antithetic pair
+    if (pc.mode == 1u) {
+        uint pair_id = id >> 1u;
+        uint gcount = max(pc.gate_count, 1u);
+
+        GpuShipState s;
+        float u_stage = hash_u01(pc.iter_seed, pair_id, 1u);
+        uint start_gate = 0u;
+        vec3 pos, vel;
+        vec4 quat = vec4(0.0, 0.0, 0.0, 1.0);
+
+        if (u_stage < 0.25) {
+            // Standard course start + rich pos/vel/attitude/tumble jitter
+            start_gate = 0u;
+            vec3 jpos = vec3(
+                (hash_u01(pc.iter_seed, pair_id, 2u) - 0.5) * 32.0,
+                (hash_u01(pc.iter_seed, pair_id, 3u) - 0.5) * 32.0,
+                (hash_u01(pc.iter_seed, pair_id, 4u) - 0.5) * 20.0
+            );
+            vec3 jvel = vec3(
+                (hash_u01(pc.iter_seed, pair_id, 5u) - 0.5) * 14.0,
+                (hash_u01(pc.iter_seed, pair_id, 6u) - 0.5) * 14.0,
+                (hash_u01(pc.iter_seed, pair_id, 7u) - 0.5) * 8.0
+            );
+            pos = vec3(-140.0, -40.0, 15.0) + jpos;
+            vel = vec3(24.0, 6.0, -1.5) + jvel;
+        } else {
+            // Random gate approach across all 8 gates with wide 3D approach angles & speeds
+            start_gate = uint(floor(hash_u01(pc.iter_seed, pair_id, 8u) * float(gcount))) % gcount;
+            uint prev_gate = (start_gate + gcount - 1u) % gcount;
+            vec3 g_cur = gates[start_gate].pos_r.xyz;
+            vec3 g_prv = gates[prev_gate].pos_r.xyz;
+            vec3 approach = normalize(g_cur - g_prv + vec3(1e-4));
+            float dist_back = 25.0 + hash_u01(pc.iter_seed, pair_id, 9u) * 65.0;
+            vec3 lat = vec3(
+                (hash_u01(pc.iter_seed, pair_id, 10u) - 0.5) * 42.0,
+                (hash_u01(pc.iter_seed, pair_id, 11u) - 0.5) * 42.0,
+                (hash_u01(pc.iter_seed, pair_id, 12u) - 0.5) * 28.0
+            );
+            pos = g_cur - approach * dist_back + lat;
+            float spd = 10.0 + hash_u01(pc.iter_seed, pair_id, 13u) * 22.0;
+            vel = approach * spd + vec3(
+                (hash_u01(pc.iter_seed, pair_id, 16u) - 0.5) * 14.0,
+                (hash_u01(pc.iter_seed, pair_id, 17u) - 0.5) * 14.0,
+                (hash_u01(pc.iter_seed, pair_id, 18u) - 0.5) * 10.0
+            );
+
+            vec3 x_ax = vec3(1.0, 0.0, 0.0);
+            vec3 rot_ax = cross(x_ax, approach);
+            float dp = clamp(dot(x_ax, approach), -1.0, 1.0);
+            quat = (length(rot_ax) > 1e-4) ? q_from_axis_angle(rot_ax, acos(dp)) : vec4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        // Random 3D attitude perturbation (up to +-0.85 rad) so ship must actively orient!
+        vec3 rand_ax = normalize(vec3(
+            hash_u01(pc.iter_seed, pair_id, 19u) - 0.5,
+            hash_u01(pc.iter_seed, pair_id, 20u) - 0.5,
+            hash_u01(pc.iter_seed, pair_id, 21u) - 0.5
+        ) + vec3(1e-4));
+        float rand_ang = (hash_u01(pc.iter_seed, pair_id, 22u) - 0.5) * 1.7;
+        vec4 q_jit = q_from_axis_angle(rand_ax, rand_ang);
+        // Multiply q_jit * quat
+        quat = q_norm(vec4(
+            q_jit.w * quat.xyz + quat.w * q_jit.xyz + cross(q_jit.xyz, quat.xyz),
+            q_jit.w * quat.w - dot(q_jit.xyz, quat.xyz)
+        ));
+
+        // Random initial tumble, fuel mass (shifting inertia), and reaction wheel momentum
+        vec3 init_omega = vec3(
+            (hash_u01(pc.iter_seed, pair_id, 23u) - 0.5) * 1.2,
+            (hash_u01(pc.iter_seed, pair_id, 24u) - 0.5) * 1.2,
+            (hash_u01(pc.iter_seed, pair_id, 25u) - 0.5) * 1.2
+        );
+        float init_fuel = 35.0 + hash_u01(pc.iter_seed, pair_id, 26u) * 45.0;
+        vec3 init_wh = vec3(
+            (hash_u01(pc.iter_seed, pair_id, 27u) - 0.5) * 16.0,
+            (hash_u01(pc.iter_seed, pair_id, 28u) - 0.5) * 16.0,
+            (hash_u01(pc.iter_seed, pair_id, 29u) - 0.5) * 16.0
+        );
+
+        // Occasional single-nozzle RCS fault for robustness
+        uint fault = 0u;
+        if (hash_u01(pc.iter_seed, pair_id, 14u) < 0.15) {
+            uint bit = uint(floor(hash_u01(pc.iter_seed, pair_id, 15u) * 6.0));
+            fault = (1u << bit);
+        }
+
+        s.pos_fuel = vec4(pos, init_fuel);
+        s.vel_thr  = vec4(vel, hash_u01(pc.iter_seed, pair_id, 30u) * 0.6);
+        s.quat     = quat;
+        s.omega_therm   = vec4(init_omega, 0.0);
+        s.wheel_h_score = vec4(init_wh, 0.0);
+        s.gimbal_pad    = vec4(0.0);
+        s.flags = uvec4(fault, start_gate, 0u, 0u);
+        s.meta  = uvec4(id, pair_id, 0u, 0u);
+        ships[id] = s;
+
+        float d0 = length(gates[start_gate].pos_r.xyz - pos);
+        fitness[id] = 0.0;
+        aux[id] = vec4(d0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Mode 0 (eval + accumulate fitness) & Mode 2 (hero_only eval)
+    GpuShipState s = ships[id];
+    if (pc.mode == 0u && s.flags.w != 0u) {
+        vec4 prev = aux[id];
+        if (prev.w < 0.5) {
+            fitness[id] -= 180.0;
+            prev.w = 1.0;
+            aux[id] = prev;
+        }
+        return; // Early-exit crashed/OOB ships (saves full MLP evaluation!)
+    }
+    uint gcount = max(pc.gate_count, 1u);
+    uint gidx  = s.flags.y % gcount;
+    uint gidx2 = (gidx + 1u) % gcount;
+    GpuRingGate g  = gates[gidx];
+    GpuRingGate g2 = gates[gidx2];
+
+    vec3 g_pos  = g.pos_r.xyz;
+    vec3 g2_pos = g2.pos_r.xyz;
+    vec3 g_norm = q_rot(g.quat, vec3(0.0, 0.0, 1.0));
+
+    vec3 to_gate  = g_pos - s.pos_fuel.xyz;
+    float dist_g  = length(to_gate);
+    vec3 dir_gate = to_gate / max(dist_g, 1e-4);
+
+    vec3 rel_pos_b  = q_rot_inv(s.quat, to_gate) / 80.0;
+    vec3 rel_pos2_b = q_rot_inv(s.quat, g2_pos - s.pos_fuel.xyz) / 120.0;
+    vec3 vel_b      = q_rot_inv(s.quat, s.vel_thr.xyz) / 30.0;
+    vec3 gnorm_b    = q_rot_inv(s.quat, g_norm);
+
+    // Local gravity & nearest asteroid hazard in body frame
+    vec3 a_grav = vec3(0.0);
+    float min_clear = 999.0;
+    vec3 nearest_r = vec3(100.0, 0.0, 0.0);
+    for (uint i = 0u; i < min(pc.body_count, 8u); ++i) {
+        vec3 b_pos = bodies[i].pos_mu.xyz;
+        float orb_r = bodies[i].orb.y;
+        float orb_w = bodies[i].orb.z;
+        float orb_p = bodies[i].orb.w;
+        if (orb_r > 0.0 && orb_w != 0.0) {
+            float ang = orb_p + orb_w * pc.sim_time_s;
+            b_pos = vec3(orb_r * cos(ang), orb_r * sin(ang), 0.0);
+        }
+        vec3 r = s.pos_fuel.xyz - b_pos;
+        float rlen = length(r);
+        float clear = rlen - bodies[i].orb.x - 2.2;
+        if (clear < min_clear) {
+            min_clear = clear;
+            nearest_r = -r; // vector from ship to body center
+        }
+        float eps = bodies[i].orb.x * 0.25 + 1.0;
+        float r2s = dot(r, r) + eps * eps;
+        a_grav += r * (-bodies[i].pos_mu.w / (r2s * sqrt(r2s)));
+    }
+    vec3 grav_b = q_rot_inv(s.quat, a_grav) / 20.0;
+    vec3 haz_b  = q_rot_inv(s.quat, nearest_r) / 60.0;
+    vec3 nose   = q_rot(s.quat, vec3(1.0, 0.0, 0.0));
+    float nose_align = dot(nose, dir_gate);
+
+    float obs[32];
+    obs[0]  = clamp(rel_pos_b.x, -2.0, 2.0);
+    obs[1]  = clamp(rel_pos_b.y, -2.0, 2.0);
+    obs[2]  = clamp(rel_pos_b.z, -2.0, 2.0);
+    obs[3]  = clamp(rel_pos2_b.x, -2.0, 2.0);
+    obs[4]  = clamp(rel_pos2_b.y, -2.0, 2.0);
+    obs[5]  = clamp(rel_pos2_b.z, -2.0, 2.0);
+    obs[6]  = clamp(vel_b.x, -2.0, 2.0);
+    obs[7]  = clamp(vel_b.y, -2.0, 2.0);
+    obs[8]  = clamp(vel_b.z, -2.0, 2.0);
+    obs[9]  = gnorm_b.x;
+    obs[10] = gnorm_b.y;
+    obs[11] = gnorm_b.z;
+    obs[12] = clamp(grav_b.x, -2.0, 2.0);
+    obs[13] = clamp(grav_b.y, -2.0, 2.0);
+    obs[14] = clamp(grav_b.z, -2.0, 2.0);
+    obs[15] = clamp(haz_b.x, -2.0, 2.0);
+    obs[16] = clamp(haz_b.y, -2.0, 2.0);
+    obs[17] = clamp(haz_b.z, -2.0, 2.0);
+    obs[18] = clamp((min_clear - 10.0) / 40.0, -1.0, 1.0);
+    obs[19] = clamp(s.omega_therm.x / 3.0, -2.0, 2.0);
+    obs[20] = clamp(s.omega_therm.y / 3.0, -2.0, 2.0);
+    obs[21] = clamp(s.omega_therm.z / 3.0, -2.0, 2.0);
+    obs[22] = s.wheel_h_score.x / 18.0;
+    obs[23] = s.wheel_h_score.y / 18.0;
+    obs[24] = s.wheel_h_score.z / 18.0;
+    obs[25] = nose_align;
+    obs[26] = clamp(dist_g / 100.0, 0.0, 2.5);
+    obs[27] = s.pos_fuel.w / 80.0;
+    obs[28] = s.vel_thr.w;
+    obs[29] = ((g.flags_pad.x & 2u) != 0u) ? 1.0 : 0.0;
+    obs[30] = (s.flags.x != 0u) ? 1.0 : 0.0;
+    obs[31] = 1.0;
+
+    uint pair_id = id >> 1u;
+    float sign_es = ((id & 1u) == 0u) ? 1.0 : -1.0;
+    float sig = (pc.mode == 2u) ? 0.0 : pc.explore_sigma;
+
+    // Layer 1: 32 -> 64 packed into 32 half2 uints (cuts VGPR pressure in half!)
+    uint h1_p[32];
+    for (uint hp = 0u; hp < 32u; ++hp) {
+        float pair_val[2];
+        for (uint k = 0u; k < 2u; ++k) {
+            uint h = hp * 2u + k;
+            uint bidx = OFF_B1 + h;
+            float acc = weights[bidx];
+            if (sig > 0.0) acc += sign_es * sig * philox_gauss(pc.iter_seed, pair_id, bidx);
+            uint row = OFF_W1 + h * OBS_DIM;
+            for (uint i = 0u; i < OBS_DIM; ++i) {
+                uint widx = row + i;
+                float w = weights[widx];
+                if (sig > 0.0) w += sign_es * sig * philox_gauss(pc.iter_seed, pair_id, widx);
+                acc += w * obs[i];
+            }
+            pair_val[k] = tanh(acc);
+        }
+        h1_p[hp] = packHalf2x16(vec2(pair_val[0], pair_val[1]));
+    }
+
+    // Fused Layer 2 (64 -> 64) + Layer 3 (64 -> 9): zero h2[64] VGPR array!
+    float act[9];
+    for (uint a = 0u; a < ACT_DIM; ++a) {
+        uint bidx = OFF_B3 + a;
+        float b = weights[bidx];
+        if (sig > 0.0) b += sign_es * sig * philox_gauss(pc.iter_seed, pair_id, bidx);
+        act[a] = b;
+    }
+
+    for (uint h = 0u; h < HID2_DIM; ++h) {
+        uint bidx = OFF_B2 + h;
+        float acc = weights[bidx];
+        if (sig > 0.0) acc += sign_es * sig * philox_gauss(pc.iter_seed, pair_id, bidx);
+        uint row = OFF_W2 + h * HID1_DIM;
+        for (uint hp = 0u; hp < 32u; ++hp) {
+            vec2 hv = unpackHalf2x16(h1_p[hp]);
+            uint widx0 = row + hp * 2u;
+            uint widx1 = widx0 + 1u;
+            float w0 = weights[widx0];
+            float w1 = weights[widx1];
+            if (sig > 0.0) {
+                w0 += sign_es * sig * philox_gauss(pc.iter_seed, pair_id, widx0);
+                w1 += sign_es * sig * philox_gauss(pc.iter_seed, pair_id, widx1);
+            }
+            acc += w0 * hv.x + w1 * hv.y;
+        }
+        float h2_val = tanh(acc);
+        for (uint a = 0u; a < ACT_DIM; ++a) {
+            uint widx = OFF_W3 + a * HID2_DIM + h;
+            float w = weights[widx];
+            if (sig > 0.0) w += sign_es * sig * philox_gauss(pc.iter_seed, pair_id, widx);
+            act[a] += w * h2_val;
+        }
+    }
+    for (uint a = 0u; a < ACT_DIM; ++a) {
+        act[a] = tanh(act[a]);
+    }
+
+    GpuSpaceCmd c;
+    float thr = 0.5 * (act[0] + 1.0);
+    c.main_gimbal = vec4(thr, act[1] * 0.21, act[2] * 0.21, 0.0);
+    c.wheel_torque = vec4(act[3] * 25.0, act[4] * 25.0, act[5] * 25.0, 0.0);
+
+    uint rcs = 0u;
+    if (act[5] >  0.40) rcs |= (1u << 0u);
+    if (act[5] < -0.40) rcs |= (1u << 1u);
+    if (act[4] >  0.40) rcs |= (1u << 2u);
+    if (act[4] < -0.40) rcs |= (1u << 3u);
+    if (act[3] >  0.45) rcs |= (1u << 4u);
+    if (act[3] < -0.45) rcs |= (1u << 5u);
+    if (act[6] >  0.42) rcs |= (1u << 6u);
+    if (act[6] < -0.42) rcs |= (1u << 7u);
+    if (act[7] >  0.42) rcs |= (1u << 8u);
+    if (act[7] < -0.42) rcs |= (1u << 9u);
+    if (act[8] >  0.42) rcs |= (1u << 10u);
+    if (act[8] < -0.42) rcs |= (1u << 11u);
+    c.rcs_bits_pad = uvec4(rcs, 0u, 0u, 0u);
+    cmds[id] = c;
+
+    // Accumulate dense step reward in Mode 0
+    if (pc.mode == 0u) {
+        vec4 prev = aux[id];
+        float rew = 0.0;
+
+        if (s.flags.w != 0u) {
+            if (prev.w < 0.5) {
+                rew -= 180.0;
+                prev.w = 1.0;
+            }
+        } else {
+            float d_gates = float(s.flags.z) - prev.y;
+            float d_score = s.wheel_h_score.w - prev.z;
+            if (d_gates > 0.5) {
+                rew += d_gates * 220.0 + max(d_score, 0.0) * 0.5;
+            } else {
+                // Potential-based progress toward current gate
+                float progress = clamp(prev.x - dist_g, -5.0, 5.0);
+                rew += progress * 2.2;
+            }
+
+            float vel_toward = dot(s.vel_thr.xyz, dir_gate);
+            rew += clamp(vel_toward / 25.0, -1.0, 1.5) * 0.35;
+
+            // Retro-flip gate rewards flipping nose backward near the ring
+            bool is_retro = ((g.flags_pad.x & 2u) != 0u) && (dist_g < 35.0);
+            float target_align = is_retro ? (-dot(nose, normalize(s.vel_thr.xyz + vec3(1e-4)))) : nose_align;
+            rew += target_align * 0.14;
+
+            // Anti-tumble, hazard avoidance, fuel efficiency
+            rew -= 0.03 * dot(s.omega_therm.xyz, s.omega_therm.xyz);
+            rew -= 0.012 * thr;
+            if (min_clear < 15.0) {
+                rew -= 1.8 * clamp((15.0 - min_clear) / 15.0, 0.0, 1.0);
+            }
+            if (length(s.pos_fuel.xyz) > 230.0) {
+                rew -= 1.0;
+            }
+        }
+
+        fitness[id] += rew;
+        aux[id] = vec4(dist_g, float(s.flags.z), s.wheel_h_score.w, prev.w);
+    }
+}

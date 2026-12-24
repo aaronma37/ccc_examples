@@ -1,0 +1,25 @@
+// Layer 2 Contract: Same-Thread GPU RL Policy & Bullet-Time Branching API
+contract SpaceRlApi @ v1 {
+    opaque SpaceRlHandle;
+
+    data RlGhostRibbon {
+        pts: Vec3f[24];
+        final_quat: Quatf;
+        fitness: f32;
+        is_winner: u8;
+    }
+
+    data RlGhostBatch {
+        count: u32;
+        best_fitness: f32;
+        mean_fitness: f32;
+        rl_ms: f32;
+        ribbons: RlGhostRibbon[64];
+    }
+
+    interface ISpaceRl {
+        fn eval_hero(self: SpaceRlHandle, sim_time_s: f32) -> bool;
+        fn run_branch(self: SpaceRlHandle, sim_time_s: f32, horizon_steps: u32, out_ghosts: []RlGhostBatch) -> bool;
+        fn reset_policy(self: SpaceRlHandle) -> bool;
+    }
+}

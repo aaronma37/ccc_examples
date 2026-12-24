@@ -1,0 +1,66 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer WeightsBuf      { float weights[];     };
+layout(std430, binding = 1) buffer AdamMBuf        { float adam_m[];      };
+layout(std430, binding = 2) buffer AdamVBuf        { float adam_v[];      };
+layout(std430, binding = 3) readonly buffer AdvBuf { float shaped_adv[];  }; // 2 * n_pairs centered-rank advantages
+
+layout(push_constant) uniform PushConst {
+    uint  weight_count;
+    uint  weight_offset; // offset into weights[] (0 for solo/Blue, weight_count for Red)
+    uint  n_pairs;
+    uint  iter_seed;
+    float lr;
+    float sigma;
+    float weight_decay;
+    float beta1_corr;    // 1.0 - beta1^t
+    float beta2_corr;    // 1.0 - beta2^t
+} pc;
+
+// Exact same Philox-style hash as policy shaders -> N(0,1) approximation
+float philox_gauss(uint seed, uint pair_id, uint w_idx) {
+    uint x = seed ^ (pair_id * 0x9E3779B9u) ^ (w_idx * 0x85EBCA6Bu);
+    x ^= x >> 16u; x *= 0x7FEB352Du;
+    x ^= x >> 15u; x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    float u1 = float(x & 0xFFFFu) / 65535.0;
+    float u2 = float((x >> 16u) & 0xFFFFu) / 65535.0;
+    return (u1 + u2 - 1.0) * 2.4494897;
+}
+
+void main() {
+    // 1 Wave32 subgroup (32 cooperating lanes) per weight parameter w!
+    uint w = gl_WorkGroupID.x;
+    if (w >= pc.weight_count) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    float partial_grad = 0.0;
+    for (uint p = lane; p < pc.n_pairs; p += 32u) {
+        float diff = shaped_adv[2u * p] - shaped_adv[2u * p + 1u];
+        if (abs(diff) > 1e-6) {
+            partial_grad += diff * philox_gauss(pc.iter_seed, p, w);
+        }
+    }
+
+    float grad = subgroupAdd(partial_grad);
+    if (lane != 0u) return;
+
+    float g = grad / (2.0 * float(pc.n_pairs) * max(pc.sigma, 1e-5));
+    uint idx = pc.weight_offset + w;
+    float theta = weights[idx];
+
+    // Decoupled AdamW ascent (maximizing fitness)
+    const float beta1 = 0.9;
+    const float beta2 = 0.999;
+    float m = beta1 * adam_m[w] + (1.0 - beta1) * g;
+    float v = beta2 * adam_v[w] + (1.0 - beta2) * (g * g);
+    adam_m[w] = m;
+    adam_v[w] = v;
+
+    float m_hat = m / max(pc.beta1_corr, 1e-6);
+    float v_hat = v / max(pc.beta2_corr, 1e-6);
+    float step = pc.lr * (m_hat / (sqrt(v_hat) + 1e-8) - pc.weight_decay * theta);
+    weights[idx] = clamp(theta + step, -6.0, 6.0);
+}

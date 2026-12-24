@@ -1,0 +1,73 @@
+// Layer 2 Contract: 3D Space Acrobatics, Gravity Wells & Ghost Multiverse Visualization
+contract SpaceViz @ v1 {
+    opaque SpaceVizHandle;
+
+    data BodyViz {
+        pos: Vec3f;
+        radius: f32;
+        mu: f32;
+        kind: u32; // 0 = rocky asteroid, 1 = oblate planetoid
+    }
+
+    data GateViz {
+        pos: Vec3f;
+        quat: Quatf;
+        radius: f32;
+        gate_flags: u32;
+        state: u32; // 0 = upcoming, 1 = active target, 2 = cleared
+    }
+
+    data GhostRibbon {
+        pts: Vec3f[24];
+        final_quat: Quatf;
+        fitness: f32;
+        is_winner: u8;
+    }
+
+    data SpaceVizFrame {
+        stamp: TimestampNs;
+        step_idx: u32;
+        sim_time_s: f32;
+        ship_pos: Vec3f;
+        ship_vel: Vec3f;
+        ship_quat: Quatf;
+        ship_omega: Vec3f;
+        wheel_h: Vec3f;
+        gimbal: f32[2];
+        throttle_act: f32;
+        rcs_bits: u16;
+        rcs_fault_mask: u32;
+        fuel_kg: f32;
+        gates_cleared: u32;
+        gate_total: u32;
+        score: f32;
+        branch_active: u8;
+        training_active: u8;
+        safety_active: u8;
+        active_envs: u32;
+        rl_step_ms: f32;
+        body_count: u32;
+        gate_count: u32;
+        enemy_present: u8;
+        blue_laser: u8;
+        red_laser: u8;
+        enemy_pos: Vec3f;
+        enemy_vel: Vec3f;
+        enemy_quat: Quatf;
+        enemy_throttle: f32;
+        enemy_score: f32;
+        bodies: BodyViz[8];
+        gates: GateViz[16];
+    }
+
+    data GhostVizBatch {
+        stamp: TimestampNs;
+        count: u32;
+        ribbons: GhostRibbon[64];
+    }
+
+    interface ISpaceVizSink {
+        fn on_frame(self: SpaceVizHandle, frame: SpaceVizFrame) -> bool;
+        fn on_ghosts(self: SpaceVizHandle, ghosts: GhostVizBatch) -> bool;
+    }
+}
